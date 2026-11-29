@@ -39,6 +39,10 @@ def py_check(code: str) -> str:
     return f'"{sys.executable}" -c "{code}"'
 
 
+async def disarmed_kill(_proc: object) -> None:
+    """Stands in for terminate_process_group / kill_process_group when a test needs the kill to miss."""
+
+
 CHECK_PASS = py_check("pass")
 CHECK_OUT_IS_DONE = py_check(
     "import pathlib,sys;p=pathlib.Path('out.txt');"
@@ -690,8 +694,8 @@ class RingerCliTests(unittest.TestCase):
             check = py_check("import os,time;open('check.pid','w').write(str(os.getpid()));time.sleep(40)")
             started = time.monotonic()
             try:
-                with unittest.mock.patch.object(ringer, "terminate_process_group", lambda proc: None), \
-                        unittest.mock.patch.object(ringer, "kill_process_group", lambda proc: None):
+                with unittest.mock.patch.object(ringer, "terminate_process_group", disarmed_kill), \
+                        unittest.mock.patch.object(ringer, "kill_process_group", disarmed_kill):
                     _, timed_out, output = asyncio.run(
                         asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=30)
                     )
@@ -731,6 +735,65 @@ class RingerCliTests(unittest.TestCase):
         self.assertIn("[ringer.py] check timed out after 1s", excerpt)
         self.assertLess(excerpt.index("MARKER-BEFORE-DEADLINE"), excerpt.index("check timed out"))
         self.assertIn("MARKER-BEFORE-DEADLINE", failure_context)
+
+    @unittest.skipUnless(os.name == "nt", "taskkill is the Windows kill path; POSIX uses killpg")
+    def test_windows_tree_kill_does_not_block_the_event_loop(self) -> None:
+        # Observed in review: taskkill ran through a blocking subprocess.run for
+        # ~0.9 s per call (10 s allowed), stalling every other task's reads and timers.
+        async def scenario() -> tuple[bool, float, float]:
+            proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time;time.sleep(30)")
+            gaps: list[float] = []
+            done = asyncio.Event()
+
+            async def ticker() -> None:
+                last = time.monotonic()
+                while not done.is_set():
+                    await asyncio.sleep(0.01)
+                    now = time.monotonic()
+                    gaps.append(now - last)
+                    last = now
+
+            tick = asyncio.create_task(ticker())
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            try:
+                killed = await ringer.kill_windows_process_tree(proc)
+            finally:
+                elapsed = time.monotonic() - started
+                done.set()
+                await tick
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+            return killed, elapsed, max(gaps)
+
+        killed, elapsed, max_gap = asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+
+        self.assertTrue(killed)
+        self.assertLess(max_gap, elapsed / 2, f"the loop stalled {max_gap:.2f}s during a {elapsed:.2f}s kill")
+
+    def test_kill_all_workers_kills_the_workers_concurrently(self) -> None:
+        # On Windows each kill is a ~1 s taskkill, so Ctrl+C with N workers must
+        # not pay N of them one after another, in either stage.
+        running = {"terminate": 0, "kill": 0}
+        peak = {"terminate": 0, "kill": 0}
+
+        def slow(stage: str) -> object:
+            async def fake(_proc: object) -> None:
+                running[stage] += 1
+                peak[stage] = max(peak[stage], running[stage])
+                await asyncio.sleep(0.2)
+                running[stage] -= 1
+
+            return fake
+
+        procs = {pid: unittest.mock.Mock(returncode=None) for pid in (101, 102, 103)}
+        runner = unittest.mock.Mock(active_processes=procs)
+        with unittest.mock.patch.object(ringer, "terminate_process_group", slow("terminate")), \
+                unittest.mock.patch.object(ringer, "kill_process_group", slow("kill")):
+            asyncio.run(asyncio.wait_for(ringer.RingerRunner.kill_all_workers(runner), timeout=30))
+
+        self.assertEqual(peak, {"terminate": 3, "kill": 3})
 
     def test_dry_run_command_redirects_stdin_from_the_platform_null_device(self) -> None:
         # The dry-run line is meant to be pasted; cmd.exe and PowerShell have no
