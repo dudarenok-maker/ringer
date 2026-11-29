@@ -27,14 +27,18 @@ jobs:
         run: python3 -m unittest discover -s tests -v
 
   windows:
-    # Non-blocking harness for native-Windows contributions (see PR #17).
-    # The suite is POSIX-only today; the job exists so Windows PRs carry
-    # executed proof on windows-latest. Flip to required once it's green.
+    # Harness for native-Windows contributions (see PR #17). The suite is
+    # expected to pass on native Windows with no POSIX tools on PATH; the job
+    # stays non-blocking until a green windows-latest run has been observed,
+    # then flip it to required.
     name: windows harness (non-blocking)
     runs-on: windows-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          # test_contributors.py audits full git history
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
