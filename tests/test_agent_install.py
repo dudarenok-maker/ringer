@@ -12,22 +12,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _symlinks_available() -> bool:
-    """Creating a symlink needs Developer Mode (or elevation) on Windows."""
-    with tempfile.TemporaryDirectory() as temp_root:
-        target = Path(temp_root) / "target"
-        target.write_text("x", encoding="utf-8")
-        try:
-            os.symlink(target, Path(temp_root) / "link")
-        except (OSError, NotImplementedError):
-            return False
-    return True
-
-
-CAN_SYMLINK = _symlinks_available()
-SYMLINK_SKIP_REASON = "symlink creation needs Windows Developer Mode or elevation"
-
-
 class AgentInstallTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -42,7 +26,7 @@ class AgentInstallTests(unittest.TestCase):
         env["USERPROFILE"] = str(self.home)
         env["RINGER_HOME"] = str(self.ringer_home)
         return subprocess.run(
-            [sys.executable, "ringer.py", *args],
+            [sys.executable, str(ROOT / "ringer.py"), *args],
             cwd=str(cwd),
             env=env,
             text=True,
@@ -171,11 +155,9 @@ class AgentInstallTests(unittest.TestCase):
         self.assertEqual(["echo keep-me"], kept)
         self.assertFalse((self.home / ".claude" / "skills" / "ringer").exists())
 
-    @unittest.skipUnless(CAN_SYMLINK, SYMLINK_SKIP_REASON)
     def test_project_variant_writes_under_temp_cwd(self) -> None:
         project = Path(self.tmp.name) / "project"
         project.mkdir()
-        os.symlink(ROOT / "ringer.py", project / "ringer.py")
 
         install = self.run_cli("install-agent", "--project", cwd=project)
         self.assertEqual(0, install.returncode, install.stderr)
