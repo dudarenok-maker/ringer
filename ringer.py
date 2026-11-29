@@ -11602,10 +11602,7 @@ def one_request_manifest(
             TaskSpec(
                 key="answer",
                 spec=packet.text,
-                check=(
-                    "test -s answer.md || "
-                    "{ echo 'FAIL: answer.md was not created or is empty'; exit 1; }"
-                ),
+                check=ASK_ANSWER_CHECK,
                 engine=engine,
                 expect_files=("answer.md",),
                 timeout_s=timeout_s,
@@ -11621,6 +11618,18 @@ def one_request_manifest(
             ),
         ),
     )
+
+
+# Checks run through the platform shell (cmd.exe on Windows), where `test` and
+# `{ ...; }` do not exist, so the one-request check is an interpreter one-liner.
+ASK_ANSWER_CHECK = (
+    f"{quote_shell_arg(sys.executable)} -c "
+    + quote_shell_arg(
+        "import os,sys;"
+        "os.path.isfile('answer.md') and os.path.getsize('answer.md')>0 or "
+        "(print('FAIL: answer.md was not created or is empty'),sys.exit(1))"
+    )
+)
 
 
 def print_packet_report(packet: ContextPacket, workdir: Path) -> None:

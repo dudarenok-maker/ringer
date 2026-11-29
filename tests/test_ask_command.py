@@ -231,6 +231,33 @@ class AskCommandTests(unittest.TestCase):
             self.assertIn("one-request", library["artifacts"])
             self.assertFalse((workdir / "packet.txt").exists())
 
+    def test_answer_check_runs_under_the_platform_shell(self) -> None:
+        # The check is executed by cmd.exe on Windows and /bin/sh elsewhere, so it
+        # must not lean on POSIX-only `test` / `{ ...; }`.
+        def run_check(cwd: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ringer.ASK_ANSWER_CHECK,
+                shell=True,
+                cwd=cwd,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            missing = run_check(root)
+            self.assertEqual(1, missing.returncode, missing.stdout)
+            self.assertIn("FAIL: answer.md was not created or is empty", missing.stdout)
+            (root / "answer.md").write_text("", encoding="utf-8")
+            empty = run_check(root)
+            self.assertEqual(1, empty.returncode, empty.stdout)
+            self.assertIn("FAIL: answer.md was not created or is empty", empty.stdout)
+            (root / "answer.md").write_text("Ship Wednesday.\n", encoding="utf-8")
+            present = run_check(root)
+            self.assertEqual(0, present.returncode, present.stdout)
+
     def test_ask_leaves_no_hud_listening(self) -> None:
         # Occupy hud_port with a bare listener so a regressed spawn cannot bind
         # (and so leaves nothing behind); hud.log is opened only on the spawn path.
