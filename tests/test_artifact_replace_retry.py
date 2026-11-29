@@ -72,9 +72,14 @@ class ReplaceRetryTests(unittest.TestCase):
 
     def test_lock_acquire_retries_permission_error_on_windows(self) -> None:
         """Windows O_CREAT|O_EXCL under contention can raise PermissionError
-        (errno 13) instead of FileExistsError; the update must still land."""
+        (errno 13) instead of FileExistsError; the lock must still be taken.
+
+        Drives _exclusive_lock directly and builds the Path before faking
+        os.name: pathlib reads os.name at call time, so constructing a Path
+        under the fake would yield a WindowsPath and mangle POSIX paths."""
         real_open = ringer.os.open
         calls = {"n": 0}
+        lock_path = self.root / "x.lock"
 
         def flaky(path, flags, *args, **kwargs):
             calls["n"] += 1
@@ -85,12 +90,13 @@ class ReplaceRetryTests(unittest.TestCase):
         with mock.patch.object(ringer.os, "name", "nt"), mock.patch.object(
             ringer.os, "open", side_effect=flaky
         ):
-            update_artifact_library_live(
-                self.root, run_name="a", run_id="id-a", identity="t", state="live"
-            )
+            with ringer._exclusive_lock(lock_path, 5.0, 30.0):
+                held = lock_path.exists()
 
+        self.assertIs(type(lock_path), type(Path()))
         self.assertGreaterEqual(calls["n"], 2)
-        self.assertEqual(list(read_artifact_library(self.root)["artifacts"]), ["a"])
+        self.assertTrue(held)
+        self.assertFalse(lock_path.exists())
 
     def test_lock_acquire_permission_error_raises_on_posix(self) -> None:
         """On POSIX a PermissionError is a genuinely unwritable dir: no spin."""
