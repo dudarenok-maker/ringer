@@ -2559,6 +2559,26 @@ class StateWriter:
                 print(f"state writer error: {exc}", file=sys.stderr)
 
 
+_REPLACE_RETRY_DELAYS = (0.025, 0.05, 0.1, 0.2, 0.4)
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace, retried on PermissionError.
+
+    On Windows, renaming onto a file another process holds open fails with
+    ACCESS_DENIED ([WinError 5]). Concurrent Ringer runs share library.json,
+    index.html and live/*.html, so the collision is routine and brief; a
+    bounded backoff rides it out instead of dropping the write.
+    """
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd: int | None = None
@@ -2574,7 +2594,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             fd = None
             fh.write(text)
             fh.flush()
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if fd is not None:
@@ -3241,7 +3261,35 @@ def _write_active_runs(runs: dict[str, dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(_prune_active_runs(runs), indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
+
+
+@contextlib.contextmanager
+def _exclusive_lock(lock_path: Path, timeout: float, stale_after: float) -> Iterable[None]:
+    """Exclusive-create sentinel lock (see _active_runs_lock for the
+    rationale). A caller that cannot acquire within timeout proceeds unlocked."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd = None
+    while fd is None:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if time.time() - lock_path.stat().st_mtime > stale_after:
+                    lock_path.unlink()
+                    continue
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
 
 
 @contextlib.contextmanager
@@ -3274,28 +3322,8 @@ def _active_runs_lock(timeout: float = 5.0, stale_after: float = 30.0) -> Iterab
     never worse than before this lock existed.
     """
     lock_path = active_runs_path().with_name(active_runs_path().name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
-    fd = None
-    while fd is None:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            with contextlib.suppress(OSError):
-                if time.time() - lock_path.stat().st_mtime > stale_after:
-                    lock_path.unlink()
-                    continue
-            if time.monotonic() > deadline:
-                break
-            time.sleep(0.05)
-    try:
+    with _exclusive_lock(lock_path, timeout, stale_after):
         yield
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            with contextlib.suppress(OSError):
-                lock_path.unlink()
 
 
 def read_active_runs() -> dict[str, dict[str, Any]]:
@@ -3375,6 +3403,17 @@ def artifact_deliverables_dir(state_dir: Path, run_id: str, task_key: str) -> Pa
     )
 
 
+@contextlib.contextmanager
+def _artifact_library_lock(state_dir: Path, timeout: float = 5.0, stale_after: float = 30.0) -> Iterable[None]:
+    """Serialise library.json read-modify-write across concurrent Ringer
+    processes, so one run's entry is not overwritten by another's stale copy.
+    Lock order: library lock before the active-runs lock, never the reverse."""
+    with _exclusive_lock(
+        artifact_library_path(state_dir).with_name("library.json.lock"), timeout, stale_after
+    ):
+        yield
+
+
 def read_artifact_library(state_dir: Path) -> dict[str, Any]:
     path = artifact_library_path(state_dir)
     try:
@@ -3440,19 +3479,20 @@ def update_artifact_library_live(
     now: datetime | None = None,
 ) -> None:
     now_iso = (now or datetime.now(timezone.utc)).isoformat()
-    library = read_artifact_library(state_dir)
-    artifacts = library.setdefault("artifacts", {})
-    existing = artifacts.get(run_name) if isinstance(artifacts.get(run_name), dict) else None
-    artifacts[run_name] = _library_entry(
-        state_dir=state_dir,
-        run_name=run_name,
-        run_id=run_id,
-        identity=identity,
-        state=state,
-        now_iso=now_iso,
-        existing=existing,
-    )
-    write_artifact_library(state_dir, library)
+    with _artifact_library_lock(state_dir):
+        library = read_artifact_library(state_dir)
+        artifacts = library.setdefault("artifacts", {})
+        existing = artifacts.get(run_name) if isinstance(artifacts.get(run_name), dict) else None
+        artifacts[run_name] = _library_entry(
+            state_dir=state_dir,
+            run_name=run_name,
+            run_id=run_id,
+            identity=identity,
+            state=state,
+            now_iso=now_iso,
+            existing=existing,
+        )
+        write_artifact_library(state_dir, library)
 
 
 def append_artifact_library_version(
@@ -3470,35 +3510,36 @@ def append_artifact_library_version(
     now: datetime | None = None,
 ) -> None:
     now_iso = (now or datetime.now(timezone.utc)).isoformat()
-    library = read_artifact_library(state_dir)
-    artifacts = library.setdefault("artifacts", {})
-    existing = artifacts.get(run_name) if isinstance(artifacts.get(run_name), dict) else None
-    entry = _library_entry(
-        state_dir=state_dir,
-        run_name=run_name,
-        run_id=run_id,
-        identity=identity,
-        state=outcome,
-        now_iso=now_iso,
-        existing=existing,
-    )
-    new_version = {
-        "run_id": run_id,
-        "path": str(version_path),
-        "report_path": str(report_path) if report_path is not None else None,
-        "finished_at": now_iso,
-        "outcome": outcome,
-        "tasks_pass": tasks_pass,
-        "tasks_fail": tasks_fail,
-        "deliverables": [dict(item) for item in deliverables or []],
-    }
-    versions = [new_version]
-    for version in entry["versions"]:
-        if version.get("run_id") != run_id:
-            versions.append(version)
-    entry["versions"] = versions[:ARTIFACT_LIBRARY_MAX_VERSIONS]
-    artifacts[run_name] = entry
-    write_artifact_library(state_dir, library)
+    with _artifact_library_lock(state_dir):
+        library = read_artifact_library(state_dir)
+        artifacts = library.setdefault("artifacts", {})
+        existing = artifacts.get(run_name) if isinstance(artifacts.get(run_name), dict) else None
+        entry = _library_entry(
+            state_dir=state_dir,
+            run_name=run_name,
+            run_id=run_id,
+            identity=identity,
+            state=outcome,
+            now_iso=now_iso,
+            existing=existing,
+        )
+        new_version = {
+            "run_id": run_id,
+            "path": str(version_path),
+            "report_path": str(report_path) if report_path is not None else None,
+            "finished_at": now_iso,
+            "outcome": outcome,
+            "tasks_pass": tasks_pass,
+            "tasks_fail": tasks_fail,
+            "deliverables": [dict(item) for item in deliverables or []],
+        }
+        versions = [new_version]
+        for version in entry["versions"]:
+            if version.get("run_id") != run_id:
+                versions.append(version)
+        entry["versions"] = versions[:ARTIFACT_LIBRARY_MAX_VERSIONS]
+        artifacts[run_name] = entry
+        write_artifact_library(state_dir, library)
     prune_artifact_versions(state_dir, versions[ARTIFACT_LIBRARY_MAX_VERSIONS:])
 
 
@@ -3521,23 +3562,24 @@ def prune_artifact_versions(state_dir: Path, versions: list[dict[str, Any]]) -> 
 
 
 def reconcile_artifact_library_dead_runs(state_dir: Path) -> None:
-    library = read_artifact_library(state_dir)
-    artifacts = library.get("artifacts", {})
-    if not isinstance(artifacts, dict):
-        return
-    active = read_active_runs()
-    changed = False
-    now_iso = datetime.now(timezone.utc).isoformat()
-    for entry in artifacts.values():
-        if not isinstance(entry, dict) or entry.get("state") != "live":
-            continue
-        run_id = str(entry.get("current_run_id", ""))
-        if not run_id or run_id not in active:
-            entry["state"] = "died"
-            entry["updated_at"] = now_iso
-            changed = True
-    if changed:
-        write_artifact_library(state_dir, library)
+    with _artifact_library_lock(state_dir):
+        library = read_artifact_library(state_dir)
+        artifacts = library.get("artifacts", {})
+        if not isinstance(artifacts, dict):
+            return
+        active = read_active_runs()
+        changed = False
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for entry in artifacts.values():
+            if not isinstance(entry, dict) or entry.get("state") != "live":
+                continue
+            run_id = str(entry.get("current_run_id", ""))
+            if not run_id or run_id not in active:
+                entry["state"] = "died"
+                entry["updated_at"] = now_iso
+                changed = True
+        if changed:
+            write_artifact_library(state_dir, library)
 
 
 def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
@@ -11739,7 +11781,7 @@ def write_settings(path: Path, settings: dict[str, Any]) -> None:
     backup_file(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
 
 
 def hook_command_contains(value: Any, needle: str = "ringer_nudge.py") -> bool:
