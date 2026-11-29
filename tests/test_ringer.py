@@ -705,6 +705,39 @@ class RingerCliTests(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertIn("[ringer.py] check timed out after 1s", output)
 
+    def test_dry_run_command_redirects_stdin_from_the_platform_null_device(self) -> None:
+        # The dry-run line is meant to be pasted; cmd.exe and PowerShell have no
+        # /dev/null (cmd answers "The system cannot find the path specified.").
+        manifest = self.write_manifest(
+            "dry-null",
+            self.manifest(
+                "dry-null",
+                {
+                    "key": "dry",
+                    "engine": "write_done",
+                    "spec": "Write done.",
+                    "expect_files": ["out.txt"],
+                    "check": CHECK_OUT_IS_DONE,
+                },
+            ),
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", str(RINGER_PATH), "--config", str(self.config_path), "run", str(manifest),
+             "--dry-run", "--no-dashboard"],
+            cwd=ROOT,
+            env=self.isolated_env(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        [line] = [l for l in result.stdout.splitlines() if l.strip().startswith("command:")]
+        null_device = "NUL" if os.name == "nt" else "/dev/null"
+        self.assertTrue(line.endswith(f" < {null_device}"), line)
+
     def test_worker_log_command_line_round_trips_through_the_backfill_parser(self) -> None:
         # scripts/backfill_model_from_logs.py reads the `command:` line with POSIX
         # shlex.split on every platform, so Windows-shell quoting there broke it:

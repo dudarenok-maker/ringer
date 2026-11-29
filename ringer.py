@@ -11533,7 +11533,8 @@ def dry_run(
         elif task.full_access and not config.allow_full_access:
             print("    command: ERROR full_access requires allow_full_access=true in config")
         else:
-            print(f"    command: {shell_command_for_display(cmd)} < /dev/null")
+            null_device = "NUL" if os.name == "nt" else "/dev/null"
+            print(f"    command: {shell_command_for_display(cmd)} < {null_device}")
 
 
 def print_lint_findings(findings: list[str]) -> None:
