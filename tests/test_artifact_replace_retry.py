@@ -65,6 +65,37 @@ class ReplaceRetryTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(list(self.root.glob("*.tmp")), [])
 
+    def test_lock_acquire_retries_permission_error_on_windows(self) -> None:
+        """Windows O_CREAT|O_EXCL under contention can raise PermissionError
+        (errno 13) instead of FileExistsError; the update must still land."""
+        real_open = ringer.os.open
+        calls = {"n": 0}
+
+        def flaky(path, flags, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(ringer.os, "name", "nt"), mock.patch.object(
+            ringer.os, "open", side_effect=flaky
+        ):
+            update_artifact_library_live(
+                self.root, run_name="a", run_id="id-a", identity="t", state="live"
+            )
+
+        self.assertGreaterEqual(calls["n"], 2)
+        self.assertEqual(list(read_artifact_library(self.root)["artifacts"]), ["a"])
+
+    def test_lock_acquire_permission_error_raises_on_posix(self) -> None:
+        """On POSIX a PermissionError is a genuinely unwritable dir: no spin."""
+        with mock.patch.object(ringer.os, "name", "posix"), mock.patch.object(
+            ringer.os, "open", side_effect=PermissionError(13, "Permission denied")
+        ):
+            with self.assertRaises(PermissionError):
+                with ringer._exclusive_lock(self.root / "x.lock", 5.0, 30.0):
+                    pass
+
     def test_interleaved_library_updates_both_survive(self) -> None:
         """Two runs updating different entries must not drop each other's.
 

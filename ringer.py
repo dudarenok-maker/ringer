@@ -3274,7 +3274,12 @@ def _exclusive_lock(lock_path: Path, timeout: float, stale_after: float) -> Iter
     while fd is None:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as exc:
+            # On Windows a contended O_EXCL create can raise errno 13 instead
+            # of FileExistsError (the holder's unlink is still pending); on
+            # POSIX it is a genuinely unwritable dir and must raise at once.
+            if isinstance(exc, PermissionError) and os.name != "nt":
+                raise
             with contextlib.suppress(OSError):
                 if time.time() - lock_path.stat().st_mtime > stale_after:
                     lock_path.unlink()
