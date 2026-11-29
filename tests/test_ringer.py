@@ -652,19 +652,23 @@ class RingerCliTests(unittest.TestCase):
         # Observed in review: on Windows the timeout killed only cmd.exe; the
         # check's own process kept stdout open and the final communicate() waited
         # for it with no bound, so CHECK_TIMEOUT_S did not bound the run.
+        # 3 s, not 1: the check's Python must start and write child.pid before
+        # the deadline, which took over 1 s under load in review.
         original_timeout = ringer.CHECK_TIMEOUT_S
-        ringer.CHECK_TIMEOUT_S = 1
+        ringer.CHECK_TIMEOUT_S = 3
         # A surviving grandchild (the failure mode) still has the dir as its cwd.
         with tempfile.TemporaryDirectory(prefix="ringer-check-grandchild-", ignore_cleanup_errors=True) as tmp:
             check = py_check(
                 "import subprocess,sys,time;"
-                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
                 "open('child.pid','w').write(str(p.pid));p.wait()"
             )
             started = time.monotonic()
             try:
                 returncode, timed_out, output = asyncio.run(
-                    asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=30)
+                    # The check path's Windows worst case is 3 + 10 + 5 + 10 + 5 = 33 s; an
+                    # unbounded wait would hang on the 120 s grandchild.
+                    asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=60)
                 )
             finally:
                 ringer.CHECK_TIMEOUT_S = original_timeout
@@ -678,10 +682,10 @@ class RingerCliTests(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     os.kill(child_pid, signal.SIGTERM)
 
-        self.assertLess(elapsed, 15, output)
+        self.assertLess(elapsed, 45, output)
         self.assertTrue(timed_out)
         self.assertNotEqual(returncode, 0)
-        self.assertIn("[ringer.py] check timed out after 1s", output)
+        self.assertIn("[ringer.py] check timed out after 3s", output)
         self.assertFalse(child_alive, f"grandchild {child_pid} outlived the check timeout")
 
     def test_check_timeout_wait_is_bounded_even_if_the_kill_misses(self) -> None:
@@ -715,16 +719,19 @@ class RingerCliTests(unittest.TestCase):
         # learned only that the check timed out, not where it hung. The noise
         # before the marker is longer than the excerpt, so a head-kept excerpt
         # would drop both the marker and the timeout line.
+        # 3 s, not 1: the marker must be printed before the deadline, and the
+        # check's Python took over 1 s to start under load in review.
         original_timeout = ringer.CHECK_TIMEOUT_S
-        ringer.CHECK_TIMEOUT_S = 1
+        ringer.CHECK_TIMEOUT_S = 3
         with tempfile.TemporaryDirectory(prefix="ringer-check-partial-", ignore_cleanup_errors=True) as tmp:
             check = py_check(
                 "import sys,time;print('x'*3000);print('MARKER-BEFORE-DEADLINE');"
-                "sys.stdout.flush();time.sleep(8)"
+                "sys.stdout.flush();time.sleep(10)"
             )
             task = ringer.TaskSpec(key="partial", spec="Spec.", check=check)
             try:
-                verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=30))
+                # Above the check path's Windows worst case (3 + 10 + 5 + 10 + 5 = 33 s).
+                verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=60))
             finally:
                 ringer.CHECK_TIMEOUT_S = original_timeout
             failure_context = ringer.build_failure_context(Path(tmp) / "no-worker.log", verify.raw_output_excerpt)
@@ -732,7 +739,7 @@ class RingerCliTests(unittest.TestCase):
         self.assertTrue(verify.check_timed_out)
         excerpt = verify.raw_output_excerpt
         self.assertIn("MARKER-BEFORE-DEADLINE", excerpt)
-        self.assertIn("[ringer.py] check timed out after 1s", excerpt)
+        self.assertIn("[ringer.py] check timed out after 3s", excerpt)
         self.assertLess(excerpt.index("MARKER-BEFORE-DEADLINE"), excerpt.index("check timed out"))
         self.assertIn("MARKER-BEFORE-DEADLINE", failure_context)
 
