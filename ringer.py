@@ -10019,7 +10019,8 @@ class Verifier:
             ok=ok,
             check_returncode=check_returncode,
             check_timed_out=check_timed_out,
-            raw_output_excerpt=output[:2000],
+            # A timed-out check's last lines show where it hung, and end with the timeout line.
+            raw_output_excerpt=output[-2000:] if check_timed_out else output[:2000],
             missing_files=missing_files,
         )
 
@@ -10046,22 +10047,25 @@ class Verifier:
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
+        # Read incrementally, as the worker path does: cancelling communicate()
+        # at the deadline would discard what the check printed before it.
+        capture = RollingBytes(max_bytes=1_000_000)
+        reader = asyncio.create_task(read_stream_into(proc.stdout, capture))
         timed_out = False
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=CHECK_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            timed_out = True
-            terminate_process_group(proc)
-            try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-            except asyncio.TimeoutError:
-                kill_process_group(proc)
-                # Bounded: a surviving descendant holding the pipe must not hang the run.
-                try:
-                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-                except asyncio.TimeoutError:
-                    stdout = b""
-        output = stdout.decode("utf-8", errors="replace") if stdout else ""
+            if not await wait_for_exit_and_eof(proc, reader, CHECK_TIMEOUT_S):
+                timed_out = True
+                terminate_process_group(proc)
+                if not await wait_for_exit_and_eof(proc, reader, 5):
+                    kill_process_group(proc)
+                    # Bounded: a surviving descendant holding the pipe must not hang the run.
+                    await wait_for_exit_and_eof(proc, reader, 5)
+        finally:
+            if not reader.done():
+                reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+        output = capture.text()
         if timed_out:
             output += f"\n[ringer.py] check timed out after {CHECK_TIMEOUT_S}s\n"
         return proc.returncode, timed_out, output
@@ -10739,6 +10743,30 @@ class RollingBytes:
 
     def text(self) -> str:
         return bytes(self.data).decode("utf-8", errors="replace")
+
+
+async def read_stream_into(stream: asyncio.StreamReader | None, capture: RollingBytes) -> None:
+    if stream is None:
+        return
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            return
+        capture.extend(chunk)
+
+
+async def wait_for_exit_and_eof(
+    proc: asyncio.subprocess.Process,
+    reader: "asyncio.Task[None]",
+    timeout: float,
+) -> bool:
+    """True when proc exited and reader hit EOF within timeout; the reader keeps running."""
+    waiter = asyncio.ensure_future(proc.wait())
+    try:
+        _, pending = await asyncio.wait({waiter, reader}, timeout=timeout)
+    finally:
+        waiter.cancel()
+    return not pending
 
 
 class AsyncFileCloser:

@@ -705,6 +705,33 @@ class RingerCliTests(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertIn("[ringer.py] check timed out after 1s", output)
 
+    def test_check_timeout_keeps_the_output_printed_before_the_deadline(self) -> None:
+        # Observed in review: communicate() was cancelled at the deadline, which
+        # threw away what the check had already printed, so the retry prompt
+        # learned only that the check timed out, not where it hung. The noise
+        # before the marker is longer than the excerpt, so a head-kept excerpt
+        # would drop both the marker and the timeout line.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 1
+        with tempfile.TemporaryDirectory(prefix="ringer-check-partial-", ignore_cleanup_errors=True) as tmp:
+            check = py_check(
+                "import sys,time;print('x'*3000);print('MARKER-BEFORE-DEADLINE');"
+                "sys.stdout.flush();time.sleep(8)"
+            )
+            task = ringer.TaskSpec(key="partial", spec="Spec.", check=check)
+            try:
+                verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=30))
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+            failure_context = ringer.build_failure_context(Path(tmp) / "no-worker.log", verify.raw_output_excerpt)
+
+        self.assertTrue(verify.check_timed_out)
+        excerpt = verify.raw_output_excerpt
+        self.assertIn("MARKER-BEFORE-DEADLINE", excerpt)
+        self.assertIn("[ringer.py] check timed out after 1s", excerpt)
+        self.assertLess(excerpt.index("MARKER-BEFORE-DEADLINE"), excerpt.index("check timed out"))
+        self.assertIn("MARKER-BEFORE-DEADLINE", failure_context)
+
     def test_dry_run_command_redirects_stdin_from_the_platform_null_device(self) -> None:
         # The dry-run line is meant to be pasted; cmd.exe and PowerShell have no
         # /dev/null (cmd answers "The system cannot find the path specified.").
