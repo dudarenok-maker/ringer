@@ -34,6 +34,16 @@ def toml_string(value: object) -> str:
     return json.dumps(str(value))
 
 
+def py_check(code: str) -> str:
+    """A check command that means the same under cmd.exe and /bin/sh.
+
+    Ringer runs checks through the platform shell, so POSIX-only idioms do not
+    survive Windows. `code` must not contain double quotes, `$`, backticks, `%`
+    or backslashes - single-quote string literals inside it.
+    """
+    return f'"{sys.executable}" -c "{code}"'
+
+
 def init_git_repo(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     (path / "README.md").write_text("hello baseline\n", encoding="utf-8")
@@ -113,9 +123,10 @@ class BaselineModeTests(unittest.TestCase):
                                 "spec": "Placeholder spec; baseline never spawns a worker.",
                                 # Asserts something already true of the tree —
                                 # the kind of assertion that MUST pass baseline.
-                                "check": (
-                                    "grep -q 'hello baseline' README.md || "
-                                    "{ echo FAIL: README.md lost its content; exit 1; }"
+                                "check": py_check(
+                                    "import sys;"
+                                    "'hello baseline' in open('README.md').read() or "
+                                    "(print('FAIL: README.md lost its content'),sys.exit(1))"
                                 ),
                             },
                             {
@@ -124,9 +135,10 @@ class BaselineModeTests(unittest.TestCase):
                                 "spec": "Placeholder spec; baseline never spawns a worker.",
                                 # Demands a file a worker would create — the
                                 # kind of assertion EXPECTED to fail baseline.
-                                "check": (
-                                    "test -f built-by-worker.txt || "
-                                    "{ echo FAIL: built-by-worker.txt not present; exit 1; }"
+                                "check": py_check(
+                                    "import os,sys;"
+                                    "os.path.isfile('built-by-worker.txt') or "
+                                    "(print('FAIL: built-by-worker.txt not present'),sys.exit(1))"
                                 ),
                             },
                         ],

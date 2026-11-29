@@ -114,6 +114,16 @@ audience: worker
 """
 
 
+def py_check(code: str) -> str:
+    """A check command that means the same under cmd.exe and /bin/sh.
+
+    Ringer runs checks through the platform shell, so POSIX-only idioms do not
+    survive Windows. `code` must not contain double quotes, `$`, backticks, `%`
+    or backslashes - single-quote string literals inside it.
+    """
+    return f'"{sys.executable}" -c "{code}"'
+
+
 def toml_string(value: object) -> str:
     return json.dumps(str(value))
 
@@ -736,7 +746,11 @@ class SteeringMockEngineFunctionalTests(unittest.TestCase):
                                 "engine": "mock",
                                 "task_type": "code-feature",
                                 "spec": "MOCK_FILE: result.txt\nsteered run\nMOCK_END",
-                                "check": "test \"$(cat result.txt)\" = \"steered run\"",
+                                "check": py_check(
+                                    "import pathlib,sys;"
+                                    "sys.exit(0 if pathlib.Path('result.txt').read_text()"
+                                    ".rstrip(chr(10))=='steered run' else 1)"
+                                ),
                                 "expect_files": ["result.txt"],
                             }
                         ],
