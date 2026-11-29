@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,20 +127,18 @@ class HudModelsTabTests(unittest.TestCase):
         self.assertFalse(default_db.with_name(default_db.name + "-shm").exists())
 
     def test_api_models_error_path_returns_200(self) -> None:
+        # A directory as the log path is a real, portable read failure:
+        # PermissionError on Windows, IsADirectoryError on POSIX.
+        self.log_path.mkdir()
         _server, port = self.start_server()
 
-        # A file-as-parent path only raises on POSIX; Path.exists() just
-        # returns False on Windows. Force the unreadable-log failure instead.
-        with mock.patch(
-            "ringer.build_models_api_payload", side_effect=OSError("log unreadable")
-        ):
-            with urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5) as response:
-                self.assertEqual(200, response.status)
-                payload = json.loads(response.read().decode("utf-8"))
+        with urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5) as response:
+            self.assertEqual(200, response.status)
+            payload = json.loads(response.read().decode("utf-8"))
 
         self.assertEqual([], payload["groups"])
         self.assertEqual([], payload["rollup"])
-        self.assertEqual("log unreadable", payload["error"])
+        self.assertIn(str(self.log_path.name), payload["error"])
         self.assertIn("generated_at", payload)
 
     def test_frontend_sources_include_models_tab_and_api_fetch(self) -> None:
