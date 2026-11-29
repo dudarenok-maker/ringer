@@ -10056,7 +10056,11 @@ class Verifier:
                 stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
             except asyncio.TimeoutError:
                 kill_process_group(proc)
-                stdout, _ = await proc.communicate()
+                # Bounded: a surviving descendant holding the pipe must not hang the run.
+                try:
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+                except asyncio.TimeoutError:
+                    stdout = b""
         output = stdout.decode("utf-8", errors="replace") if stdout else ""
         if timed_out:
             output += f"\n[ringer.py] check timed out after {CHECK_TIMEOUT_S}s\n"
@@ -10511,7 +10515,8 @@ class RingerRunner:
                     await asyncio.wait_for(proc.wait(), timeout=5)
                 except asyncio.TimeoutError:
                     kill_process_group(proc)
-                    await proc.wait()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=5)
             try:
                 await asyncio.wait_for(reader, timeout=5)
             except asyncio.TimeoutError:
@@ -11374,7 +11379,33 @@ def append_text(path: Path, text: str) -> None:
         fh.write(text)
 
 
+def kill_windows_process_tree(proc: asyncio.subprocess.Process) -> bool:
+    """Kill proc and every descendant on Windows; False when taskkill could not.
+
+    There are no process groups on Windows, and proc.terminate() kills only the
+    direct child (cmd.exe for a check), leaving the real process holding the
+    output pipe. taskkill /T walks the tree, so it must run while proc is alive.
+    """
+    if proc.returncode is not None:
+        return False
+    taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+    try:
+        result = subprocess.run(
+            [str(taskkill), "/T", "/F", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+    if os.name == "nt" and kill_windows_process_tree(proc):
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -11387,6 +11418,8 @@ def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
 
 
 def kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if os.name == "nt" and kill_windows_process_tree(proc):
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:

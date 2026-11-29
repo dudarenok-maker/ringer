@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import os
@@ -641,6 +642,67 @@ class RingerCliTests(unittest.TestCase):
 
         self.assertTrue(timed_out)
         self.assertNotEqual(returncode, 0)
+        self.assertIn("[ringer.py] check timed out after 1s", output)
+
+    def test_check_timeout_kills_a_grandchild_that_holds_the_pipe(self) -> None:
+        # Observed in review: on Windows the timeout killed only cmd.exe; the
+        # check's own process kept stdout open and the final communicate() waited
+        # for it with no bound, so CHECK_TIMEOUT_S did not bound the run.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 1
+        # A surviving grandchild (the failure mode) still has the dir as its cwd.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-grandchild-", ignore_cleanup_errors=True) as tmp:
+            check = py_check(
+                "import subprocess,sys,time;"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+                "open('child.pid','w').write(str(p.pid));p.wait()"
+            )
+            started = time.monotonic()
+            try:
+                returncode, timed_out, output = asyncio.run(
+                    asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=30)
+                )
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+            elapsed = time.monotonic() - started
+            child_pid = int((Path(tmp) / "child.pid").read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            while ringer.pid_is_alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            child_alive = ringer.pid_is_alive(child_pid)
+            if child_alive:
+                with contextlib.suppress(OSError):
+                    os.kill(child_pid, signal.SIGTERM)
+
+        self.assertLess(elapsed, 15, output)
+        self.assertTrue(timed_out)
+        self.assertNotEqual(returncode, 0)
+        self.assertIn("[ringer.py] check timed out after 1s", output)
+        self.assertFalse(child_alive, f"grandchild {child_pid} outlived the check timeout")
+
+    def test_check_timeout_wait_is_bounded_even_if_the_kill_misses(self) -> None:
+        # Backstop for the above: with both kills disarmed, a process holding the
+        # pipe must still not make the post-kill communicate() wait forever.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 1
+        # The disarmed shell may outlive the cleanup kill by a moment on Windows.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-unbounded-", ignore_cleanup_errors=True) as tmp:
+            check = py_check("import os,time;open('check.pid','w').write(str(os.getpid()));time.sleep(40)")
+            started = time.monotonic()
+            try:
+                with unittest.mock.patch.object(ringer, "terminate_process_group", lambda proc: None), \
+                        unittest.mock.patch.object(ringer, "kill_process_group", lambda proc: None):
+                    _, timed_out, output = asyncio.run(
+                        asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=30)
+                    )
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(int((Path(tmp) / "check.pid").read_text(encoding="utf-8")), signal.SIGTERM)
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 20, output)
+        self.assertTrue(timed_out)
         self.assertIn("[ringer.py] check timed out after 1s", output)
 
     def test_worker_log_command_line_round_trips_through_the_backfill_parser(self) -> None:
