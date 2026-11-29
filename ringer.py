@@ -11354,7 +11354,7 @@ async def run_baseline(manifest: Manifest, *, config: AppConfig) -> int:
     if leaked_worktrees:
         print(
             f"WARNING: {len(leaked_worktrees)} baseline worktree(s) could not be removed; "
-            f"clean up with `git -C {shlex.quote(str(manifest.repo))} worktree prune` after "
+            f"clean up with `git -C {quote_shell_arg(str(manifest.repo))} worktree prune` after "
             "removing the directories above."
         )
     print(
@@ -11408,7 +11408,7 @@ def quote_shell_arg(arg: str) -> str:
 
 
 def shell_command_for_display(parts: Iterable[str]) -> str:
-    return " ".join(shlex.quote(part) for part in parts)
+    return " ".join(quote_shell_arg(part) for part in parts)
 
 
 def dry_run(

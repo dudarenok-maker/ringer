@@ -251,6 +251,53 @@ class SetupErrorDiagnosticsTests(unittest.TestCase):
             self.assertEqual("'/tmp/a b/repo'", ringer.quote_shell_arg("/tmp/a b/repo"))
             self.assertEqual("/tmp/plain", ringer.quote_shell_arg("/tmp/plain"))
 
+    def test_prune_hint_quotes_repo_path_for_the_platform_shell(self) -> None:
+        import asyncio
+        import contextlib
+        import io
+        import types
+
+        spaced = "/tmp/a b/repo"
+
+        class FakeProc:
+            def __init__(self, returncode: int) -> None:
+                self.returncode = returncode
+
+            async def communicate(self) -> tuple[bytes, None]:
+                return b"", None
+
+        async def fake_exec(*args: str, **kwargs: object) -> FakeProc:
+            # `worktree add` succeeds, `worktree remove` fails -> leaked worktree.
+            return FakeProc(1 if "remove" in args else 0)
+
+        class FakeVerifier:
+            async def verify(self, task: object, taskdir: Path) -> object:
+                return types.SimpleNamespace(
+                    ok=True, check_returncode=0, check_timed_out=False, raw_output_excerpt=""
+                )
+
+        manifest = types.SimpleNamespace(
+            worktrees=True, repo=spaced, tasks=[types.SimpleNamespace(key="t1")]
+        )
+
+        # os.name cannot be patched around a whole run_baseline (pathlib reads
+        # it too), so pin the routing through the shared quoting helper; the
+        # per-platform output is pinned by the quote_shell_arg test above.
+        buffer = io.StringIO()
+        with unittest.mock.patch.object(ringer, "quote_shell_arg", lambda arg: f"<Q:{arg}>"), \
+                unittest.mock.patch.object(ringer, "Verifier", FakeVerifier), \
+                unittest.mock.patch.object(ringer.asyncio, "create_subprocess_exec", fake_exec), \
+                contextlib.redirect_stdout(buffer):
+            asyncio.run(ringer.run_baseline(manifest, config=None))
+        self.assertIn(f"git -C <Q:{spaced}> worktree prune", buffer.getvalue())
+
+    def test_display_command_quotes_args_for_the_platform_shell(self) -> None:
+        parts = ["tool", "/tmp/a b/file", "plain"]
+        with unittest.mock.patch.object(ringer.os, "name", "nt"):
+            self.assertEqual('tool "/tmp/a b/file" plain', ringer.shell_command_for_display(parts))
+        with unittest.mock.patch.object(ringer.os, "name", "posix"):
+            self.assertEqual("tool '/tmp/a b/file' plain", ringer.shell_command_for_display(parts))
+
     def test_plain_directory_collision_does_not_claim_a_worktree_command(self) -> None:
         combined_output, _, _, _, _ = self.run_with_stale_taskdir(
             registered_worktree=False
