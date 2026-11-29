@@ -11483,6 +11483,12 @@ def quote_shell_arg(arg: str) -> str:
     argument contains $ or a backtick (PowerShell expands them) or % (cmd.exe
     expands it), and PowerShell re-encodes an embedded " or a trailing
     backslash, so such arguments are quoted but may still be rewritten.
+    An embedded " is also not paste-safe in cmd.exe, which ignores the
+    backslash before it and so ends the quoting there: a later & | < > runs
+    as a shell operator ('a"b&echo X' gives "a\\"b&echo X", which runs echo X).
+    Escaping those with ^ would fix cmd.exe but break PowerShell, which keeps
+    the ^, so it is not done. PowerShell also cannot run a quoted program
+    path as the first token: it needs a leading "& " (& "C:\\Program Files\\x.exe" ...).
     """
     if os.name == "nt":
         if _NT_SAFE_SHELL_ARG.fullmatch(arg):
