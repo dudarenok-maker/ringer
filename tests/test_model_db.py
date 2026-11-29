@@ -257,7 +257,9 @@ class ModelDbTests(unittest.TestCase):
         cut_at = len(second_line) // 2
         partial_second = second_line[:cut_at]
         partial_start = len(first_line.encode("utf-8"))
-        self.log_path.write_text(first_line + partial_second, encoding="utf-8")
+        self.log_path.write_text(
+            first_line + partial_second, encoding="utf-8", newline=""
+        )
 
         result = sync_read_model_db(
             self.db_path,
