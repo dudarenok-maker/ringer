@@ -336,20 +336,34 @@ last_verified = 2026-07-11
             ),
             encoding="utf-8",
         )
+        # Lint rejects an engine the config does not define, and the isolated
+        # HOME has no config, so name the one the manifest uses.
+        config_path = self.root / "config.toml"
+        config_path.write_text(
+            '[engines.opencode]\nbin = "opencode"\nargs_template = ["{spec}"]\n',
+            encoding="utf-8",
+        )
         real_registry = ROOT / "registry" / "model-identity.toml"
         with mock.patch.object(ringer, "default_model_registry_path", return_value=real_registry), mock.patch.object(
             ringer, "maybe_self_update"
         ):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                self.assertEqual(1, ringer.main(["lint", str(manifest_path)]))
+                self.assertEqual(1, ringer.main(["lint", str(manifest_path), "--config", str(config_path)]))
             self.assertIn("lint: ERROR: grok-task", output.getvalue())
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertEqual(
                     1,
                     ringer.main(
-                        ["run", str(manifest_path), "--dry-run", "--no-dashboard"]
+                        [
+                            "run",
+                            str(manifest_path),
+                            "--dry-run",
+                            "--no-dashboard",
+                            "--config",
+                            str(config_path),
+                        ]
                     ),
                 )
             self.assertIn("lint: ERROR: grok-task", output.getvalue())
@@ -359,7 +373,13 @@ last_verified = 2026-07-11
                 self.assertEqual(
                     0,
                     ringer.main(
-                        ["lint", str(manifest_path), "--allow-noncanonical-route"]
+                        [
+                            "lint",
+                            str(manifest_path),
+                            "--allow-noncanonical-route",
+                            "--config",
+                            str(config_path),
+                        ]
                     ),
                 )
             self.assertIn("lint: clean", output.getvalue())
