@@ -10524,7 +10524,9 @@ class RingerRunner:
                 reader.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reader
-            self.active_processes.pop(proc.pid, None)
+            # A worker that outlived both kills stays tracked, so kill_all_workers can still reach it.
+            if proc.returncode is not None:
+                self.active_processes.pop(proc.pid, None)
         output_tail = capture.text()
         tokens = parse_token_count(output_tail, engine.token_regex)
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)

@@ -736,6 +736,69 @@ class RingerCliTests(unittest.TestCase):
         self.assertLess(excerpt.index("MARKER-BEFORE-DEADLINE"), excerpt.index("check timed out"))
         self.assertIn("MARKER-BEFORE-DEADLINE", failure_context)
 
+    def test_worker_timeout_is_bounded_and_a_surviving_worker_stays_killable(self) -> None:
+        # The worker-path twin of the check test above: with both kills disarmed,
+        # the post-kill wait must still be bounded, and the surviving worker must
+        # stay in active_processes so kill_all_workers (Ctrl+C) can still reach it.
+        manifest_path = self.write_manifest(
+            "worker-survivor",
+            self.manifest(
+                "worker-survivor",
+                {
+                    "key": "survivor",
+                    "engine": "spec_shell",
+                    "spec": "import os,time;open('worker.pid','w').write(str(os.getpid()));time.sleep(60)",
+                    "timeout_s": 1,
+                    "check": CHECK_PASS,
+                },
+            ),
+        )
+        runner = ringer.RingerRunner(
+            ringer.Manifest.from_path(manifest_path),
+            ringer.AppConfig.load(self.config_path),
+            "test-runner",
+            dashboard_enabled=False,
+        )
+        runtime = runner.runtimes[0]
+        worker_pid_file = runtime.taskdir / "worker.pid"
+
+        async def scenario() -> tuple[object, float, bool, bool]:
+            prepared, error = await runner._prepare_taskdir(runtime)
+            self.assertTrue(prepared, error)
+            started = time.monotonic()
+            with unittest.mock.patch.object(ringer, "terminate_process_group", disarmed_kill), \
+                    unittest.mock.patch.object(ringer, "kill_process_group", disarmed_kill):
+                worker = await asyncio.wait_for(runner._run_worker(runtime, runtime.task.spec, 1), timeout=25)
+            elapsed = time.monotonic() - started
+            proc = runner.active_processes.get(runtime.worker_pid)
+            tracked = proc is not None
+            if proc is not None:
+                await runner.kill_all_workers()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=10)
+            pid = int(worker_pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            while ringer.pid_is_alive(pid) and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            return worker, elapsed, tracked, ringer.pid_is_alive(pid)
+
+        try:
+            worker, elapsed, tracked, alive_after_kill_all = asyncio.run(scenario())
+        finally:
+            runner.logger.close()
+            with contextlib.suppress(OSError, ValueError):
+                leftover = int(worker_pid_file.read_text(encoding="utf-8"))
+                os.kill(leftover, signal.SIGTERM)
+                # Its cwd is under the temp dir, which tearDown removes.
+                deadline = time.monotonic() + 5
+                while ringer.pid_is_alive(leftover) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+
+        self.assertTrue(worker.timed_out)
+        self.assertLess(elapsed, 25)
+        self.assertTrue(tracked, "a worker that outlived its kills was dropped from active_processes")
+        self.assertFalse(alive_after_kill_all, "kill_all_workers did not reach the surviving worker")
+
     @unittest.skipUnless(os.name == "nt", "taskkill is the Windows kill path; POSIX uses killpg")
     def test_windows_tree_kill_does_not_block_the_event_loop(self) -> None:
         # Observed in review: taskkill ran through a blocking subprocess.run for
