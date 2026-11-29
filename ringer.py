@@ -10095,6 +10095,18 @@ class Verifier:
                     await kill_process_group(proc)
                     # Bounded: a surviving descendant holding the pipe must not hang the run.
                     await wait_for_exit_and_eof(proc, reader, 5)
+        except asyncio.CancelledError:
+            # Ctrl+C: kill_all_workers reaches only workers, and the check runs
+            # in its own session, so nothing else stops it.
+            if proc.returncode is None:
+                await terminate_process_group(proc)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                if proc.returncode is None:
+                    await kill_process_group(proc)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+            raise
         finally:
             if not reader.done():
                 reader.cancel()

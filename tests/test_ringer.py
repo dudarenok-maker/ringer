@@ -815,6 +815,46 @@ class RingerCliTests(unittest.TestCase):
         self.assertEqual(ringer.shorten_check_excerpt(finished, 500), finished.raw_output_excerpt[:500])
         self.assertEqual(ringer.check_excerpt_lines(finished, 3), ["a", "b", "c"])
 
+    def test_cancelling_a_running_check_kills_it(self) -> None:
+        # Observed in review: Ctrl+C cancels _run_check, but kill_all_workers
+        # reaches only workers, and the check runs in its own session, so the
+        # check's process kept running after ringer exited.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-cancel-", ignore_cleanup_errors=True) as tmp:
+            pid_file = Path(tmp) / "check.pid"
+            check = py_check("import os,time;open('check.pid','w').write(str(os.getpid()));time.sleep(60)")
+
+            async def scenario() -> bool:
+                task = asyncio.create_task(ringer.Verifier._run_check(check, Path(tmp)))
+                deadline = time.monotonic() + 30
+                while not (pid_file.is_file() and pid_file.read_text(encoding="utf-8")):
+                    self.assertLess(time.monotonic(), deadline, "the check never started")
+                    await asyncio.sleep(0.05)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    return True
+                return False
+
+            pid = None
+            try:
+                cancelled = asyncio.run(asyncio.wait_for(scenario(), timeout=60))
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                deadline = time.monotonic() + 5
+                while ringer.pid_is_alive(pid) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                alive = ringer.pid_is_alive(pid)
+            finally:
+                if pid is None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pid = int(pid_file.read_text(encoding="utf-8"))
+                if pid is not None and ringer.pid_is_alive(pid):
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, signal.SIGTERM)
+
+        self.assertTrue(cancelled, "cancelling _run_check did not raise CancelledError")
+        self.assertFalse(alive, f"check {pid} kept running after _run_check was cancelled")
+
     def test_worker_timeout_is_bounded_and_a_surviving_worker_stays_killable(self) -> None:
         # The worker-path twin of the check test above: with both kills disarmed,
         # the post-kill wait must still be bounded, and the surviving worker must
