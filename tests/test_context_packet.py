@@ -1,11 +1,28 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from ringer import build_context_packet
+
+
+def _symlinks_available() -> bool:
+    """Creating a symlink needs Developer Mode (or elevation) on Windows."""
+    with tempfile.TemporaryDirectory() as temp_root:
+        target = Path(temp_root) / "target"
+        target.write_text("x", encoding="utf-8")
+        try:
+            os.symlink(target, Path(temp_root) / "link")
+        except (OSError, NotImplementedError):
+            return False
+    return True
+
+
+CAN_SYMLINK = _symlinks_available()
+SYMLINK_SKIP_REASON = "symlink creation needs Windows Developer Mode or elevation"
 
 
 class ContextPacketTests(unittest.TestCase):
@@ -301,6 +318,7 @@ class DirectoryScanContainmentTests(unittest.TestCase):
     from outside the selected tree, bypassing the sensitive-filename filter.
     """
 
+    @unittest.skipUnless(CAN_SYMLINK, SYMLINK_SKIP_REASON)
     def test_symlink_out_of_the_tree_is_skipped_and_reported(self) -> None:
         with tempfile.TemporaryDirectory() as temp_root:
             root = Path(temp_root)
@@ -327,6 +345,7 @@ class DirectoryScanContainmentTests(unittest.TestCase):
                 f"expected a containment refusal, got {packet.skipped}",
             )
 
+    @unittest.skipUnless(CAN_SYMLINK, SYMLINK_SKIP_REASON)
     def test_symlink_to_a_sensitive_name_inside_the_tree_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as temp_root:
             inside = Path(temp_root) / "inside"
@@ -348,6 +367,7 @@ class DirectoryScanContainmentTests(unittest.TestCase):
                 f"expected a sensitive-target refusal, got {packet.skipped}",
             )
 
+    @unittest.skipUnless(CAN_SYMLINK, SYMLINK_SKIP_REASON)
     def test_an_explicitly_named_file_is_still_read(self) -> None:
         """Naming a file IS consent — containment applies to scans only."""
         with tempfile.TemporaryDirectory() as temp_root:
