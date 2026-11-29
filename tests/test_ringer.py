@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -641,6 +642,44 @@ class RingerCliTests(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertNotEqual(returncode, 0)
         self.assertIn("[ringer.py] check timed out after 1s", output)
+
+    def test_worker_log_command_line_round_trips_through_the_backfill_parser(self) -> None:
+        # scripts/backfill_model_from_logs.py reads the `command:` line with POSIX
+        # shlex.split on every platform, so Windows-shell quoting there broke it:
+        # a bare backslash path is mangled and a bare `'` raises "No closing quotation".
+        windows_tokens = [r"--dir=C:\Users\O'Brien\repo", r"C:\plain\path"]
+        self.write_config(
+            {"pathy": ["-c", "open('out.txt','w').write('done')", "-m", "openrouter/acme/small", *windows_tokens]}
+        )
+        manifest = self.write_manifest(
+            "log-line",
+            self.manifest(
+                "log-line",
+                {
+                    "key": "pathy",
+                    "engine": "pathy",
+                    "spec": "Write done.",
+                    "expect_files": ["out.txt"],
+                    "check": CHECK_OUT_IS_DONE,
+                },
+            ),
+        )
+
+        result = self.run_ringer(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        log = self.root / "work-log-line" / "pathy" / "worker.log"
+        backfill_spec = importlib.util.spec_from_file_location(
+            "backfill_module", ROOT / "scripts" / "backfill_model_from_logs.py"
+        )
+        assert backfill_spec is not None and backfill_spec.loader is not None
+        backfill = importlib.util.module_from_spec(backfill_spec)
+        backfill_spec.loader.exec_module(backfill)
+        self.assertEqual(("openrouter/acme/small", None), backfill.model_from_command_log(log))
+        [line] = [l for l in log.read_text(encoding="utf-8").splitlines() if l.startswith(backfill.COMMAND_PREFIX)]
+        tokens = shlex.split(line[len(backfill.COMMAND_PREFIX):])
+        for token in windows_tokens:
+            self.assertIn(token, tokens, line)
 
     def test_token_count_parser_accepts_colon_and_newline_formats(self) -> None:
         self.assertEqual(ringer.parse_token_count("tokens used: 1,234", r"tokens\s+used\s*:?\s*([0-9][0-9,]*)"), 1234)

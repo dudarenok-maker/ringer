@@ -251,6 +251,20 @@ class SetupErrorDiagnosticsTests(unittest.TestCase):
             self.assertEqual("'/tmp/a b/repo'", ringer.quote_shell_arg("/tmp/a b/repo"))
             self.assertEqual("/tmp/plain", ringer.quote_shell_arg("/tmp/plain"))
 
+    def test_windows_quoting_wraps_shell_metacharacters_not_only_whitespace(self) -> None:
+        # list2cmdline quotes only on whitespace; cmd.exe and PowerShell split
+        # bare & ; ( ) and PowerShell treats ' and , specially.
+        with unittest.mock.patch.object(ringer.os, "name", "nt"):
+            for arg in (r"C:\tmp\R&D\repo", r"C:\tmp\a;b\repo", r"C:\tmp\v(1)\repo",
+                        r"C:\Users\O'Brien\repo", r"C:\tmp\a,b\repo", "a|b", "a<b>c"):
+                self.assertEqual(f'"{arg}"', ringer.quote_shell_arg(arg), arg)
+            self.assertEqual('""', ringer.quote_shell_arg(""))
+            # list2cmdline's rules: \" for an embedded quote, and backslashes
+            # before a quote (including the closing one) are doubled.
+            self.assertEqual(r'"say \"hi\""', ringer.quote_shell_arg('say "hi"'))
+            self.assertEqual('"C:\\a&b\\\\"', ringer.quote_shell_arg("C:\\a&b\\"))
+            self.assertEqual(r"--dir=C:\plain-path_1.2/x+y", ringer.quote_shell_arg(r"--dir=C:\plain-path_1.2/x+y"))
+
     def test_prune_hint_quotes_repo_path_for_the_platform_shell(self) -> None:
         import asyncio
         import contextlib

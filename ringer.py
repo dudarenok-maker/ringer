@@ -10468,12 +10468,14 @@ class RingerRunner:
             )
             for part in cmd
         ]
+        # The command line is a machine-parsed record (scripts/backfill_model_from_logs.py
+        # reads it with POSIX shlex.split), so it is POSIX-quoted on every platform.
         append_text(
             log_path,
             "\n"
             f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
             f"[ringer.py] engine: {runtime.task.engine}\n"
-            f"[ringer.py] command: {shell_command_for_display(display_cmd)} < /dev/null\n",
+            f"[ringer.py] command: {' '.join(shlex.quote(part) for part in display_cmd)} < /dev/null\n",
         )
         capture = RollingBytes(max_bytes=1_000_000)
         try:
@@ -11396,14 +11398,39 @@ def kill_process_group(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+_NT_SAFE_SHELL_ARG = re.compile(r"[A-Za-z0-9_\-.:/\\=+]+")
+
+
 def quote_shell_arg(arg: str) -> str:
-    """Quote one argument so it pastes safely into the platform's shell.
+    """Quote one argument for the platform's shell (cmd.exe or PowerShell on Windows).
 
     shlex.quote is POSIX-only: on Windows it wraps backslash paths in single
-    quotes, which cmd.exe does not treat as quoting.
+    quotes, which cmd.exe does not treat as quoting. subprocess.list2cmdline
+    quotes only on whitespace, so on Windows any argument with a character
+    outside a conservative safe set is wrapped in double quotes, using
+    list2cmdline's backslash and embedded-quote rules. Inside double quotes
+    cmd.exe treats & | < > ( ) literally and PowerShell treats ; , ( ) &
+    literally. Limitation: no single form is safe for both shells when the
+    argument contains $ or a backtick (PowerShell expands them) or % (cmd.exe
+    expands it), and PowerShell re-encodes an embedded " or a trailing
+    backslash, so such arguments are quoted but may still be rewritten.
     """
     if os.name == "nt":
-        return subprocess.list2cmdline([arg])
+        if _NT_SAFE_SHELL_ARG.fullmatch(arg):
+            return arg
+        quoted = ['"']
+        backslashes = 0
+        for char in arg:
+            if char == "\\":
+                backslashes += 1
+                continue
+            if char == '"':
+                quoted.append("\\" * (backslashes * 2) + '\\"')
+            else:
+                quoted.append("\\" * backslashes + char)
+            backslashes = 0
+        quoted.append("\\" * (backslashes * 2) + '"')
+        return "".join(quoted)
     return shlex.quote(arg)
 
 
@@ -11622,14 +11649,18 @@ def one_request_manifest(
 
 # Checks run through the platform shell (cmd.exe on Windows), where `test` and
 # `{ ...; }` do not exist, so the one-request check is an interpreter one-liner.
-ASK_ANSWER_CHECK = (
-    f"{quote_shell_arg(sys.executable)} -c "
-    + quote_shell_arg(
-        "import os,sys;"
-        "os.path.isfile('answer.md') and os.path.getsize('answer.md')>0 or "
-        "(print('FAIL: answer.md was not created or is empty'),sys.exit(1))"
+def build_ask_answer_check(interpreter: str) -> str:
+    return (
+        f"{quote_shell_arg(interpreter)} -c "
+        + quote_shell_arg(
+            "import os,sys;"
+            "os.path.isfile('answer.md') and os.path.getsize('answer.md')>0 or "
+            "(print('FAIL: answer.md was not created or is empty'),sys.exit(1))"
+        )
     )
-)
+
+
+ASK_ANSWER_CHECK = build_ask_answer_check(sys.executable)
 
 
 def print_packet_report(packet: ContextPacket, workdir: Path) -> None:
