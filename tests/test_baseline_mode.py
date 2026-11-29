@@ -253,6 +253,50 @@ class BaselineContainmentTests(unittest.TestCase):
             self.assertIn("task key escapes the baseline scratch root", output)
             self.assertIn("0 pass, 0 fail, 1 error of 1 check(s)", output)
 
+    def test_timed_out_check_prints_where_it_hung(self) -> None:
+        # A timed-out check's excerpt keeps its tail; the first six lines of it
+        # would show only noise from the start of that window.
+        import asyncio
+        import contextlib
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("ringer_baseline_timeout_test", ROOT / "ringer.py")
+        assert spec is not None and spec.loader is not None
+        ringer = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = ringer
+        spec.loader.exec_module(ringer)
+
+        timed_out = ringer.VerifyResult(
+            ok=False,
+            check_returncode=1,
+            check_timed_out=True,
+            raw_output_excerpt="[ringer] missing expected files: out.txt\n"
+            + "noise\n" * 40
+            + "HUNG-HERE\n[ringer.py] check timed out after 60s\n",
+            missing_files=("out.txt",),
+        )
+
+        async def fake_verify(_self: object, _task: object, _taskdir: Path) -> object:
+            return timed_out
+
+        with tempfile.TemporaryDirectory() as temp_root:
+            manifest = ringer.Manifest.from_obj(
+                {
+                    "run_name": "baseline-timeout-test",
+                    "workdir": str(Path(temp_root) / "work"),
+                    "tasks": [{"key": "hangs", "spec": "Placeholder.", "check": "true"}],
+                }
+            )
+            buffer = io.StringIO()
+            with mock.patch.object(ringer.Verifier, "verify", fake_verify), contextlib.redirect_stdout(buffer):
+                asyncio.run(ringer.run_baseline(manifest, config=None))
+            output = buffer.getvalue()
+        self.assertIn("    [ringer] missing expected files: out.txt", output)
+        self.assertIn("    HUNG-HERE", output)
+        self.assertIn("    [ringer.py] check timed out after 60s", output)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

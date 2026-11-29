@@ -485,6 +485,43 @@ class SteeringObservationTests(unittest.TestCase):
             self.assertTrue(row["retry"])
             self.assertEqual(500, len(row["check_excerpt"]))
 
+    def test_observation_excerpt_of_a_timed_out_check_keeps_where_it_hung(self) -> None:
+        # A timed-out check's excerpt holds the tail of its output; the row's
+        # 500 chars must be that tail, not the start of the 2000-char window.
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            steering_dir = root / "steering"
+            manifest = Manifest.from_obj(
+                {
+                    "run_name": "observation-timeout",
+                    "workdir": str(root / "work"),
+                    "tasks": [{"key": "task-a", "engine": "mock", "spec": "Do the work", "check": "true"}],
+                }
+            )
+            runner = RingerRunner(manifest, make_config(root, steering_dir), "test", dashboard_enabled=False)
+            runtime = runner.runtimes[0]
+            runtime.attempts = 1
+            runner._write_steering_observation(
+                runtime,
+                resolved_model="openrouter/z-ai/glm-5.2",
+                retrying=False,
+                worker=WorkerResult(returncode=0, timed_out=False, tokens=None),
+                verify=VerifyResult(
+                    ok=False,
+                    check_returncode=1,
+                    check_timed_out=True,
+                    raw_output_excerpt="x" * 1900 + "\nHUNG-HERE\n[ringer.py] check timed out after 60s\n",
+                ),
+                verdict="TIMEOUT",
+                duration_ms=123,
+            )
+
+            date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            path = steering_dir / "observations" / "ringer" / f"{date}.jsonl"
+            row = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(500, len(row["check_excerpt"]))
+            self.assertTrue(row["check_excerpt"].endswith("HUNG-HERE\n[ringer.py] check timed out after 60s\n"))
+
     def test_observation_write_failure_is_logged_and_does_not_raise(self) -> None:
         with tempfile.TemporaryDirectory() as temp_root:
             root = Path(temp_root)

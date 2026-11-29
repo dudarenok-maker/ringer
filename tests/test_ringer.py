@@ -736,6 +736,85 @@ class RingerCliTests(unittest.TestCase):
         self.assertLess(excerpt.index("MARKER-BEFORE-DEADLINE"), excerpt.index("check timed out"))
         self.assertIn("MARKER-BEFORE-DEADLINE", failure_context)
 
+    def test_timed_out_check_excerpt_still_starts_with_the_missing_files_line(self) -> None:
+        # Observed in review: the tail-kept excerpt was cut from the joined
+        # string, so once the check printed ~2 KB the verifier's own
+        # missing-files line fell off its front.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 3
+        with tempfile.TemporaryDirectory(prefix="ringer-check-missing-", ignore_cleanup_errors=True) as tmp:
+            check = py_check("import sys,time;print('x'*3000);print('HUNG-HERE');sys.stdout.flush();time.sleep(10)")
+            task = ringer.TaskSpec(key="missing", spec="Spec.", check=check, expect_files=("out.txt",))
+            try:
+                verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=60))
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+            failure_context = ringer.build_failure_context(Path(tmp) / "no-worker.log", verify.raw_output_excerpt)
+
+        excerpt = verify.raw_output_excerpt
+        self.assertTrue(verify.check_timed_out)
+        self.assertTrue(excerpt.startswith("[ringer] missing expected files: out.txt\n"), excerpt[:200])
+        self.assertIn("HUNG-HERE", excerpt)
+        self.assertTrue(excerpt.endswith("[ringer.py] check timed out after 3s\n"), excerpt[-200:])
+        self.assertLessEqual(len(excerpt), 2000)
+        self.assertIn("[ringer] missing expected files: out.txt", failure_context)
+
+    def test_finished_check_excerpt_keeps_its_head_past_the_capture_cap(self) -> None:
+        # Observed in review: the 1 MB rolling capture dropped the start of a
+        # long finished check, so its excerpt began 1 MB before the end instead
+        # of at the first error.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-long-") as tmp:
+            check = py_check(
+                "import sys;print('FIRST-ERROR: foo.c:1: undefined symbol');"
+                "sys.stdout.write('z'*1200000);sys.stdout.flush();sys.exit(1)"
+            )
+            task = ringer.TaskSpec(key="long", spec="Spec.", check=check)
+            verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=60))
+
+        self.assertFalse(verify.check_timed_out)
+        self.assertEqual(verify.check_returncode, 1)
+        self.assertTrue(verify.raw_output_excerpt.startswith("FIRST-ERROR: foo.c:1"), verify.raw_output_excerpt[:80])
+        self.assertEqual(len(verify.raw_output_excerpt), 2000)
+
+    def test_rolling_capture_keeps_head_and_tail_and_marks_the_gap(self) -> None:
+        capture = ringer.RollingBytes(max_bytes=10, head_bytes=4)
+        capture.extend(b"abcdef")
+        capture.extend(b"ghijklmnop")
+        self.assertEqual(capture.text(), "abcd\n[ringer.py] 2 bytes of output omitted\nghijklmnop")
+        # Head and tail meet: nothing was lost, so no gap marker.
+        joined = ringer.RollingBytes(max_bytes=10, head_bytes=4)
+        joined.extend(b"abcdefghijkl")
+        self.assertEqual(joined.text(), "abcdefghijkl")
+        # Without a head buffer the capture is the plain tail, as before.
+        plain = ringer.RollingBytes(max_bytes=10)
+        plain.extend(b"abcdefghijkl")
+        self.assertEqual(plain.text(), "cdefghijkl")
+
+    def test_shortened_excerpt_of_a_timed_out_check_keeps_the_missing_line_and_the_tail(self) -> None:
+        # The steering row and run_baseline show less than the whole excerpt; for
+        # a timed-out check that must be where it hung, not the start of the window.
+        body = "x" * 1500 + "\nHUNG-HERE\n[ringer.py] check timed out after 60s\n"
+        timed_out = ringer.VerifyResult(
+            ok=False,
+            check_returncode=1,
+            check_timed_out=True,
+            raw_output_excerpt="[ringer] missing expected files: out.txt\n" + body,
+            missing_files=("out.txt",),
+        )
+        short = ringer.shorten_check_excerpt(timed_out, 500)
+        self.assertEqual(len(short), 500)
+        self.assertTrue(short.startswith("[ringer] missing expected files: out.txt\n"), short)
+        self.assertTrue(short.endswith("HUNG-HERE\n[ringer.py] check timed out after 60s\n"), short)
+        self.assertEqual(
+            ringer.check_excerpt_lines(timed_out, 3),
+            ["[ringer] missing expected files: out.txt", "HUNG-HERE", "[ringer.py] check timed out after 60s"],
+        )
+        finished = ringer.VerifyResult(
+            ok=False, check_returncode=1, check_timed_out=False, raw_output_excerpt="a\nb\nc\nd\n" + "y" * 900
+        )
+        self.assertEqual(ringer.shorten_check_excerpt(finished, 500), finished.raw_output_excerpt[:500])
+        self.assertEqual(ringer.check_excerpt_lines(finished, 3), ["a", "b", "c"])
+
     def test_worker_timeout_is_bounded_and_a_surviving_worker_stays_killable(self) -> None:
         # The worker-path twin of the check test above: with both kills disarmed,
         # the post-kill wait must still be bounded, and the surviving worker must

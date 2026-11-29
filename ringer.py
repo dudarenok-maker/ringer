@@ -9997,6 +9997,39 @@ def run_models_command(config: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def fit_check_excerpt(prefix: str, body: str, keep_tail: bool, limit: int) -> str:
+    """The verifier's own line (if any), then the head of the check output, or its tail when keep_tail."""
+    head = ""
+    if prefix:
+        if not body.strip():
+            return prefix[:limit]
+        head = prefix + "\n"
+    budget = max(limit - len(head), 0)
+    part = body[max(len(body) - budget, 0):] if keep_tail else body[:budget]
+    return (head + part)[:limit]
+
+
+def shorten_check_excerpt(verify: VerifyResult, limit: int) -> str:
+    """The excerpt cut to limit chars the same way it was built, so a timed-out check keeps its tail."""
+    excerpt = verify.raw_output_excerpt
+    if not verify.check_timed_out:
+        return excerpt[:limit]
+    prefix, body = "", excerpt
+    if verify.missing_files:
+        prefix, _, body = excerpt.partition("\n")
+    return fit_check_excerpt(prefix, body, True, limit)
+
+
+def check_excerpt_lines(verify: VerifyResult, count: int) -> list[str]:
+    """Up to count lines of the excerpt: its first lines, or for a timed-out check the missing-files line and its last."""
+    lines = verify.raw_output_excerpt.strip().splitlines()
+    if not verify.check_timed_out:
+        return lines[:count]
+    kept = lines[:1] if verify.missing_files else []
+    rest = lines[len(kept):]
+    return kept + rest[max(len(rest) - (count - len(kept)), 0):]
+
+
 class Verifier:
     async def verify(self, task: TaskSpec, taskdir: Path) -> VerifyResult:
         check_returncode, check_timed_out, output = await self._run_check(task.check, taskdir)
@@ -10004,9 +10037,9 @@ class Verifier:
             rel for rel in task.expect_files if not self._is_nonempty_file(self._expect_file_path(taskdir, rel))
         )
         ok = not missing_files and not check_timed_out and check_returncode == 0
+        missing_message = ""
         if missing_files:
             missing_message = f"[ringer] missing expected files: {', '.join(missing_files)}"
-            output = f"{missing_message}\n{output}" if output.strip() else missing_message
         elif not check_timed_out and check_returncode != 0 and not output.strip():
             # A silent failing check wastes the retry (no failure context to
             # inject) and blinds the eval row. Say so, in both places.
@@ -10020,7 +10053,7 @@ class Verifier:
             check_returncode=check_returncode,
             check_timed_out=check_timed_out,
             # A timed-out check's last lines show where it hung, and end with the timeout line.
-            raw_output_excerpt=output[-2000:] if check_timed_out else output[:2000],
+            raw_output_excerpt=fit_check_excerpt(missing_message, output, check_timed_out, 2000),
             missing_files=missing_files,
         )
 
@@ -10048,8 +10081,10 @@ class Verifier:
             start_new_session=True,
         )
         # Read incrementally, as the worker path does: cancelling communicate()
-        # at the deadline would discard what the check printed before it.
-        capture = RollingBytes(max_bytes=1_000_000)
+        # at the deadline would discard what the check printed before it. The
+        # head buffer keeps a long finished check's first error past the 1 MB
+        # cap (8000 bytes covers the 2000-char excerpt in any UTF-8).
+        capture = RollingBytes(max_bytes=1_000_000, head_bytes=8000)
         reader = asyncio.create_task(read_stream_into(proc.stdout, capture))
         timed_out = False
         try:
@@ -10601,7 +10636,8 @@ class RingerRunner:
             notes_parts.append(f"worker_error={worker.error}")
         if verify.missing_files:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
-        notes_parts.append("raw_check_output_first_2000_chars:")
+        # A timed-out check's excerpt keeps the tail of its output, not the head.
+        notes_parts.append(f"raw_check_output_{'last' if verify.check_timed_out else 'first'}_2000_chars:")
         notes_parts.append(verify.raw_output_excerpt)
         with contextlib.suppress(Exception):
             self._write_steering_observation(
@@ -10683,7 +10719,7 @@ class RingerRunner:
                 "verdict": verdict,
                 "duration_ms": duration_ms,
                 "worker_tokens": worker.tokens,
-                "check_excerpt": verify.raw_output_excerpt[:500],
+                "check_excerpt": shorten_check_excerpt(verify, 500),
             }
             path = (
                 steering_dir
@@ -10730,18 +10766,32 @@ class RingerRunner:
 
 
 class RollingBytes:
-    def __init__(self, max_bytes: int) -> None:
+    def __init__(self, max_bytes: int, head_bytes: int = 0) -> None:
         self.max_bytes = max_bytes
+        self.head_bytes = head_bytes
+        self.head = bytearray()
+        self.dropped = 0
         self.data = bytearray()
 
     def extend(self, chunk: bytes) -> None:
+        if len(self.head) < self.head_bytes:
+            self.head.extend(chunk[: self.head_bytes - len(self.head)])
         self.data.extend(chunk)
         overflow = len(self.data) - self.max_bytes
         if overflow > 0:
             del self.data[:overflow]
+            self.dropped += overflow
 
     def text(self) -> str:
-        return bytes(self.data).decode("utf-8", errors="replace")
+        if not self.dropped or not self.head:
+            return bytes(self.data).decode("utf-8", errors="replace")
+        if self.dropped <= len(self.head):
+            # The head reaches the tail: nothing was lost.
+            return (bytes(self.head[: self.dropped]) + bytes(self.data)).decode("utf-8", errors="replace")
+        omitted = self.dropped - len(self.head)
+        head = bytes(self.head).decode("utf-8", errors="replace")
+        tail = bytes(self.data).decode("utf-8", errors="replace")
+        return f"{head}\n[ringer.py] {omitted} bytes of output omitted\n{tail}"
 
 
 async def read_stream_into(stream: asyncio.StreamReader | None, capture: RollingBytes) -> None:
@@ -11356,8 +11406,7 @@ async def run_baseline(manifest: Manifest, *, config: AppConfig) -> int:
                 )
                 if not verify.ok:
                     failures += 1
-                    excerpt = verify.raw_output_excerpt.strip()
-                    for line in excerpt.splitlines()[:6]:
+                    for line in check_excerpt_lines(verify, 6):
                         print(f"    {line}")
             finally:
                 if worktrees:
