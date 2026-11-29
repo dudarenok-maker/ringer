@@ -10283,8 +10283,8 @@ class RingerRunner:
                 # paste-safe from anywhere.
                 if (taskdir / ".git").is_file():
                     remove_cmd = (
-                        f"git -C {shlex.quote(str(self.manifest.repo))} "
-                        f"worktree remove --force {shlex.quote(str(taskdir))}"
+                        f"git -C {quote_shell_arg(str(self.manifest.repo))} "
+                        f"worktree remove --force {quote_shell_arg(str(taskdir))}"
                     )
                     return False, (
                         f"worktree taskdir already exists (left by a previous "
@@ -11394,6 +11394,17 @@ def kill_process_group(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+
+
+def quote_shell_arg(arg: str) -> str:
+    """Quote one argument so it pastes safely into the platform's shell.
+
+    shlex.quote is POSIX-only: on Windows it wraps backslash paths in single
+    quotes, which cmd.exe does not treat as quoting.
+    """
+    if os.name == "nt":
+        return subprocess.list2cmdline([arg])
+    return shlex.quote(arg)
 
 
 def shell_command_for_display(parts: Iterable[str]) -> str:

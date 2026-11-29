@@ -13,6 +13,7 @@ record, and the summary lists setup failures explicitly.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -20,9 +21,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+SPEC = importlib.util.spec_from_file_location("ringer_module", ROOT / "ringer.py")
+assert SPEC is not None and SPEC.loader is not None
+ringer = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = ringer
+SPEC.loader.exec_module(ringer)
 
 
 def toml_string(value: object) -> str:
@@ -232,6 +240,16 @@ class SetupErrorDiagnosticsTests(unittest.TestCase):
             f"git -C {repo} worktree remove --force {stale_taskdir}",
             combined_output,
         )
+
+    def test_remove_command_quotes_paths_with_spaces_for_the_platform_shell(self) -> None:
+        # The helper reads os.name at call time, so both branches run on any host.
+        spaced = r"C:\Users\a b\repo"
+        with unittest.mock.patch.object(ringer.os, "name", "nt"):
+            self.assertEqual(f'"{spaced}"', ringer.quote_shell_arg(spaced))
+            self.assertEqual(r"C:\plain\path", ringer.quote_shell_arg(r"C:\plain\path"))
+        with unittest.mock.patch.object(ringer.os, "name", "posix"):
+            self.assertEqual("'/tmp/a b/repo'", ringer.quote_shell_arg("/tmp/a b/repo"))
+            self.assertEqual("/tmp/plain", ringer.quote_shell_arg("/tmp/plain"))
 
     def test_plain_directory_collision_does_not_claim_a_worktree_command(self) -> None:
         combined_output, _, _, _, _ = self.run_with_stale_taskdir(
