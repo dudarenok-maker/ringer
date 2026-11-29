@@ -914,11 +914,14 @@ class RingerCliTests(unittest.TestCase):
             runner.logger.close()
             with contextlib.suppress(OSError, ValueError):
                 leftover = int(worker_pid_file.read_text(encoding="utf-8"))
-                os.kill(leftover, signal.SIGTERM)
-                # Its cwd is under the temp dir, which tearDown removes.
-                deadline = time.monotonic() + 5
-                while ringer.pid_is_alive(leftover) and time.monotonic() < deadline:
-                    time.sleep(0.1)
+                # Only if it is still alive: on Windows os.kill is TerminateProcess,
+                # and a pid the test already saw exit may now be someone else's.
+                if ringer.pid_is_alive(leftover):
+                    os.kill(leftover, signal.SIGTERM)
+                    # Its cwd is under the temp dir, which tearDown removes.
+                    deadline = time.monotonic() + 5
+                    while ringer.pid_is_alive(leftover) and time.monotonic() < deadline:
+                        time.sleep(0.1)
 
         self.assertTrue(worker.timed_out)
         self.assertLess(elapsed, 25)
