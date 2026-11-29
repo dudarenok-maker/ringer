@@ -64,7 +64,8 @@ class VerifyOrderTests(unittest.TestCase):
             task = TaskSpec(
                 key="silent",
                 spec=LONG_SPEC,
-                check="false",
+                # Fails with no output at all; `false` is not a cmd.exe command.
+                check=f'"{sys.executable}" -c "raise SystemExit(1)"',
             )
             result = self.verify(task, taskdir)
 

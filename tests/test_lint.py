@@ -231,7 +231,8 @@ class LintManifestTests(unittest.TestCase):
                 task = TaskSpec(
                     key="one",
                     spec=LONG_SPEC,
-                    check="true",
+                    # `true` is not a cmd.exe command; a passing check for both shells.
+                    check=f'"{sys.executable}" -c "pass"',
                     expect_files=("~/report.md",),
                 )
                 result = asyncio.run(Verifier().verify(task, taskdir))

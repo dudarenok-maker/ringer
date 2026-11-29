@@ -18,6 +18,16 @@ def toml_string(value: object) -> str:
     return json.dumps(str(value))
 
 
+def py_check(code: str) -> str:
+    """A check command that means the same under cmd.exe and /bin/sh.
+
+    Ringer runs checks through the platform shell, so POSIX-only idioms do not
+    survive Windows. `code` must not contain double quotes, `$`, backticks, `%`
+    or backslashes - single-quote string literals inside it.
+    """
+    return f'"{sys.executable}" -c "{code}"'
+
+
 class MockEngineEndToEndTests(unittest.TestCase):
     def test_mock_engine_runs_real_ringer_loop_offline(self) -> None:
         with tempfile.TemporaryDirectory() as temp_root:
@@ -77,9 +87,10 @@ class MockEngineEndToEndTests(unittest.TestCase):
                                     "hello from mock\n"
                                     "MOCK_END"
                                 ),
-                                "check": (
-                                    "grep -q hello hello.txt || "
-                                    "{ echo FAIL: hello.txt missing hello; exit 1; }"
+                                "check": py_check(
+                                    "import sys;"
+                                    "'hello' in open('hello.txt').read() or "
+                                    "(print('FAIL: hello.txt missing hello'),sys.exit(1))"
                                 ),
                                 "expect_files": ["hello.txt"],
                             },
@@ -91,9 +102,10 @@ class MockEngineEndToEndTests(unittest.TestCase):
                                     "a worker failure and leave the check without its required file.\n"
                                     "MOCK_FAIL"
                                 ),
-                                "check": (
-                                    "test -f impossible.txt || "
-                                    "{ echo FAIL: impossible.txt was not created; exit 1; }"
+                                "check": py_check(
+                                    "import os,sys;"
+                                    "os.path.isfile('impossible.txt') or "
+                                    "(print('FAIL: impossible.txt was not created'),sys.exit(1))"
                                 ),
                                 "expect_files": ["impossible.txt"],
                             },
