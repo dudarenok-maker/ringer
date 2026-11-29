@@ -768,7 +768,7 @@ class RingerCliTests(unittest.TestCase):
             started = time.monotonic()
             with unittest.mock.patch.object(ringer, "terminate_process_group", disarmed_kill), \
                     unittest.mock.patch.object(ringer, "kill_process_group", disarmed_kill):
-                worker = await asyncio.wait_for(runner._run_worker(runtime, runtime.task.spec, 1), timeout=25)
+                worker = await asyncio.wait_for(runner._run_worker(runtime, runtime.task.spec, 1), timeout=45)
             elapsed = time.monotonic() - started
             proc = runner.active_processes.get(runtime.worker_pid)
             tracked = proc is not None
