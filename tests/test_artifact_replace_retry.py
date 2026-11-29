@@ -9,6 +9,8 @@ read-modify-write is serialised under a cross-process lock file.
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,7 +22,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ringer  # noqa: E402
 from ringer import (  # noqa: E402
+    append_artifact_library_version,
     atomic_write_text,
+    reconcile_artifact_library_dead_runs,
+    write_artifact_library,
     read_artifact_library,
     update_artifact_library_live,
 )
@@ -127,6 +132,105 @@ class ReplaceRetryTests(unittest.TestCase):
                 t.join(timeout=10)
 
         self.assertEqual(sorted(read_artifact_library(self.root)["artifacts"]), ["a", "b"])
+
+
+# Child process: runs one library writer and pauses between its read and its
+# write (after signalling `marker`) until `release` exists.
+_CHILD = """
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import ringer
+state, op, marker, release = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+real = ringer.read_artifact_library
+def slow(sd):
+    data = real(sd)
+    Path(marker).write_text("x")
+    end = time.time() + 15
+    while not os.path.exists(release) and time.time() < end:
+        time.sleep(0.02)
+    return data
+ringer.read_artifact_library = slow
+if op == "update":
+    ringer.update_artifact_library_live(state, run_name="c", run_id="id-c", identity="t", state="live")
+elif op == "append":
+    ringer.append_artifact_library_version(
+        state, run_name="c", run_id="id-c", identity="t", outcome="pass",
+        version_path=state / "v.html", report_path=None, tasks_pass=1, tasks_fail=0)
+else:
+    ringer.reconcile_artifact_library_dead_runs(state)
+"""
+
+
+class CrossProcessLibraryLockTests(unittest.TestCase):
+    """A writer in ANOTHER process, paused mid read-modify-write, must make a
+    second writer wait. An in-process lock (or a missing one) lets the
+    second write land first and the paused writer's stale copy clobber it."""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.home = self.root / "home"
+        env = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        # a seed entry that reconcile will flip to "died" (its run is not active)
+        write_artifact_library(
+            self.root,
+            {"artifacts": {"seed": {"state": "live", "current_run_id": "id-seed", "versions": []}}},
+        )
+
+    def _run_pair(self, child_op: str, parent_op) -> dict:
+        marker, release = self.root / "marker", self.root / "release"
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", _CHILD, str(Path(ringer.__file__).parent),
+             str(self.root), child_op, str(marker), str(release)],
+            env=dict(os.environ),
+        )
+        self.addCleanup(child.kill)
+        pause = threading.Event()
+        for _ in range(300):
+            if marker.exists():
+                break
+            pause.wait(0.05)
+        self.assertTrue(marker.exists(), "child never reached its read")
+        parent = threading.Thread(target=parent_op)
+        parent.start()
+        pause.wait(0.5)  # unlocked: the parent writes now; locked: it is blocked
+        release.write_text("x")
+        parent.join(timeout=20)
+        self.assertEqual(child.wait(timeout=20), 0)
+        return read_artifact_library(self.root)["artifacts"]
+
+    def _update_p(self) -> None:
+        update_artifact_library_live(self.root, run_name="p", run_id="id-p", identity="t", state="live")
+
+    def test_append_then_update(self) -> None:
+        arts = self._run_pair("append", self._update_p)
+        self.assertIn("c", arts)
+        self.assertIn("p", arts)
+
+    def test_update_then_append(self) -> None:
+        def parent() -> None:
+            append_artifact_library_version(
+                self.root, run_name="p", run_id="id-p", identity="t", outcome="pass",
+                version_path=self.root / "p.html", report_path=None, tasks_pass=1, tasks_fail=0,
+            )
+
+        arts = self._run_pair("update", parent)
+        self.assertIn("c", arts)
+        self.assertIn("p", arts)
+
+    def test_reconcile_then_update(self) -> None:
+        arts = self._run_pair("reconcile", self._update_p)
+        self.assertEqual(arts["seed"]["state"], "died")
+        self.assertIn("p", arts)
+
+    def test_update_then_reconcile(self) -> None:
+        arts = self._run_pair("update", lambda: reconcile_artifact_library_dead_runs(self.root))
+        self.assertEqual(arts["seed"]["state"], "died")
+        self.assertIn("c", arts)
 
 
 if __name__ == "__main__":
