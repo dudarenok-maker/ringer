@@ -26,6 +26,31 @@ sys.modules[SPEC.name] = ringer
 SPEC.loader.exec_module(ringer)
 
 
+def py_check(code: str) -> str:
+    """A check/worker command that means the same under cmd.exe and /bin/sh.
+
+    Ringer runs checks through the platform shell, so POSIX-only idioms
+    (`test`, `$(...)`, `{ ...; }`) do not survive Windows. `code` must not
+    contain double quotes, `$`, backticks, `%` or backslashes - single-quote
+    string literals inside it.
+    """
+    return f'"{sys.executable}" -c "{code}"'
+
+
+CHECK_PASS = py_check("pass")
+CHECK_OUT_IS_DONE = py_check(
+    "import pathlib,sys;p=pathlib.Path('out.txt');"
+    "sys.exit(0 if p.is_file() and p.read_text().rstrip(chr(10))=='done' else 1)"
+)
+CHECK_OUT_EXISTS = py_check("import os,sys;sys.exit(0 if os.path.isfile('out.txt') else 1)")
+# Mirrors: actual=$(cat out.txt 2>/dev/null); test "$actual" = expected || { echo ...; exit 1; }
+CHECK_OUT_IS_EXPECTED_ELSE_SAY_SO = py_check(
+    "import pathlib,sys;p=pathlib.Path('out.txt');"
+    "a=p.read_text().rstrip(chr(10)) if p.is_file() else '';"
+    "a=='expected' or (print('expected=expected actual='+a),sys.exit(1))"
+)
+
+
 class RingerCliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="ringer-test-")
@@ -35,13 +60,25 @@ class RingerCliTests(unittest.TestCase):
         self.state_dir = self.root / "state"
         self.write_config(
             {
-                "write_done": ["-c", "printf done > out.txt"],
-                "write_empty": ["-c", ": > out.txt"],
-                "write_wrong_file": ["-c", "printf done > wrong.txt"],
-                "sleep_then_write": ["-c", "echo $$ > worker.pid; sleep 30; printf done > out.txt"],
-                "ignore_term": ["-c", "trap '' TERM; echo $$ > worker.pid; while :; do sleep 1; done"],
+                "write_done": ["-c", "open('out.txt','w').write('done')"],
+                "write_empty": ["-c", "open('out.txt','w').close()"],
+                "write_wrong_file": ["-c", "open('wrong.txt','w').write('done')"],
+                "sleep_then_write": [
+                    "-c",
+                    "import os,time;open('worker.pid','w').write(str(os.getpid()));"
+                    "time.sleep(30);open('out.txt','w').write('done')",
+                ],
+                "ignore_term": [
+                    "-c",
+                    "import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                    "open('worker.pid','w').write(str(os.getpid()));"
+                    "any(time.sleep(1) for _ in iter(int,1))",
+                ],
                 "spec_shell": ["-c", "{spec}"],
-                "token_printer": ["-c", "printf done > out.txt; echo 'tokens used: 1,234'"],
+                "token_printer": [
+                    "-c",
+                    "open('out.txt','w').write('done');print('tokens used: 1,234')",
+                ],
             }
         )
 
@@ -63,7 +100,7 @@ class RingerCliTests(unittest.TestCase):
             lines.extend(
                 [
                     f"[engines.{name}]",
-                    'bin = "/bin/sh"',
+                    f'bin = "{Path(sys.executable).as_posix()}"',
                     f"args_template = {json.dumps(args_template)}",
                     "sandbox_args = []",
                     "full_access_args = []",
@@ -161,11 +198,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "write_done",
                     "spec": "Write done.",
                     "expect_files": ["out.txt"],
-                    "check": (
-                        'actual=$(cat out.txt 2>/dev/null); '
-                        'test "$actual" = expected || '
-                        '{ echo "expected=expected actual=$actual"; exit 1; }'
-                    ),
+                    "check": CHECK_OUT_IS_EXPECTED_ELSE_SAY_SO,
                 },
             ),
         )
@@ -189,7 +222,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "write_wrong_file",
                     "spec": "Write the wrong file.",
                     "expect_files": ["out.txt"],
-                    "check": "true",
+                    "check": CHECK_PASS,
                 },
             ),
         )
@@ -212,7 +245,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "write_empty",
                     "spec": "Write an empty file.",
                     "expect_files": ["out.txt"],
-                    "check": "test -f out.txt",
+                    "check": CHECK_OUT_EXISTS,
                 },
             ),
         )
@@ -235,7 +268,7 @@ class RingerCliTests(unittest.TestCase):
                     "spec": "Sleep too long.",
                     "expect_files": ["out.txt"],
                     "timeout_s": 1,
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -246,8 +279,17 @@ class RingerCliTests(unittest.TestCase):
         rows = self.read_rows()
         self.assertEqual([row["verdict"] for row in rows], ["TIMEOUT", "TIMEOUT"])
         self.assertIn("retry=true", rows[1]["notes"])
-        self.assertIn("worker_returncode=-15", rows[0]["notes"])
+        # terminate_process_group is killpg(SIGTERM) on POSIX (-15); on Windows it
+        # falls back to Process.terminate(), which exits the worker with code 1.
+        expected_returncode = 1 if sys.platform == "win32" else -15
+        self.assertIn(f"worker_returncode={expected_returncode}", rows[0]["notes"])
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "ringer.py's graceful-shutdown path is loop.add_signal_handler(SIGTERM), which asyncio "
+        "does not support on Windows (NotImplementedError, suppressed), and Popen.send_signal(SIGTERM) "
+        "there is TerminateProcess, so the shutdown cleanup under test cannot run",
+    )
     def test_sigterm_cleans_up_active_worker_and_finishes_state(self) -> None:
         manifest = self.write_manifest(
             "sigterm",
@@ -259,7 +301,7 @@ class RingerCliTests(unittest.TestCase):
                     "spec": "Sleep until terminated.",
                     "expect_files": ["out.txt"],
                     "timeout_s": 30,
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -306,6 +348,12 @@ class RingerCliTests(unittest.TestCase):
         self.assertEqual(state["summary"]["fail"], 1)
         self.assertEqual(state["tasks"][0]["status"], "fail")
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "ringer.py's graceful-shutdown path is loop.add_signal_handler(SIGTERM), which asyncio "
+        "does not support on Windows (NotImplementedError, suppressed), and Popen.send_signal(SIGTERM) "
+        "there is TerminateProcess, so the shutdown cleanup under test cannot run",
+    )
     def test_second_signal_during_shutdown_does_not_cancel_cleanup(self) -> None:
         manifest = self.write_manifest(
             "resignal",
@@ -317,7 +365,7 @@ class RingerCliTests(unittest.TestCase):
                     "spec": "Ignore SIGTERM until killed.",
                     "expect_files": ["out.txt"],
                     "timeout_s": 30,
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -377,9 +425,9 @@ class RingerCliTests(unittest.TestCase):
                 {
                     "key": "custom",
                     "engine": "spec_shell",
-                    "spec": "printf done > out.txt",
+                    "spec": "open('out.txt','w').write('done')",
                     "expect_files": ["out.txt"],
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -399,7 +447,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "token_printer",
                     "spec": "Print token count.",
                     "expect_files": ["out.txt"],
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -447,7 +495,7 @@ class RingerCliTests(unittest.TestCase):
                         "engine": "write_done",
                         "spec": "Write done.",
                         "expect_files": ["out.txt"],
-                        "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                        "check": CHECK_OUT_IS_DONE,
                     }
                 ],
             },
@@ -498,7 +546,7 @@ class RingerCliTests(unittest.TestCase):
                         "engine": "write_done",
                         "spec": "Cannot prepare.",
                         "expect_files": ["out.txt"],
-                        "check": "true",
+                        "check": CHECK_PASS,
                     }
                 ],
             },
@@ -555,7 +603,7 @@ class RingerCliTests(unittest.TestCase):
         # The per-run dashboard this test originally exercised was replaced by
         # the persistent Ringside hud; the surviving contract is the state
         # file: a completed run must land finished with the right summary.
-        self.write_config({"slow": ["-c", "sleep 1; printf done > out.txt"]})
+        self.write_config({"slow": ["-c", "import time;time.sleep(1);open('out.txt','w').write('done')"]})
         manifest = self.write_manifest(
             "dashboard",
             self.manifest(
@@ -565,7 +613,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "slow",
                     "spec": "Slow enough to serve state.",
                     "expect_files": ["out.txt"],
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -585,7 +633,7 @@ class RingerCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ringer-check-timeout-") as tmp:
             try:
                 returncode, timed_out, output = asyncio.run(
-                    ringer.Verifier._run_check("sleep 5", Path(tmp))
+                    ringer.Verifier._run_check(py_check("import time;time.sleep(5)"), Path(tmp))
                 )
             finally:
                 ringer.CHECK_TIMEOUT_S = original_timeout
