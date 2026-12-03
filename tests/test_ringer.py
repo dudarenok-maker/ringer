@@ -932,7 +932,20 @@ class RingerCliTests(unittest.TestCase):
     def test_windows_tree_kill_does_not_block_the_event_loop(self) -> None:
         # Observed in review: taskkill ran through a blocking subprocess.run for
         # ~0.9 s per call (10 s allowed), stalling every other task's reads and timers.
-        async def scenario() -> tuple[bool, float, float]:
+        # A real taskkill can finish in 0.03 s on a fast runner, shorter than one 16 ms
+        # Windows timer tick, so it cannot tell blocking from non-blocking. The launch is
+        # swapped for a 1 s stand-in so the kill is always slow enough to discriminate.
+        real_exec = asyncio.create_subprocess_exec
+
+        async def slow_taskkill(program: str, *args: str, **kwargs: object) -> asyncio.subprocess.Process:
+            if Path(program).name.lower() != "taskkill.exe":
+                return await real_exec(program, *args, **kwargs)
+            launched.append(program)
+            return await real_exec(sys.executable, "-c", "import time;time.sleep(1.0)", **kwargs)
+
+        launched: list[str] = []
+
+        async def scenario() -> tuple[bool, float, list[float]]:
             proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time;time.sleep(30)")
             gaps: list[float] = []
             done = asyncio.Event()
@@ -947,9 +960,11 @@ class RingerCliTests(unittest.TestCase):
 
             tick = asyncio.create_task(ticker())
             await asyncio.sleep(0.05)
+            gaps.clear()
             started = time.monotonic()
             try:
-                killed = await ringer.kill_windows_process_tree(proc)
+                with unittest.mock.patch.object(asyncio, "create_subprocess_exec", slow_taskkill):
+                    killed = await ringer.kill_windows_process_tree(proc)
             finally:
                 elapsed = time.monotonic() - started
                 done.set()
@@ -957,12 +972,16 @@ class RingerCliTests(unittest.TestCase):
                 if proc.returncode is None:
                     proc.kill()
                 await proc.wait()
-            return killed, elapsed, max(gaps)
+            return killed, elapsed, gaps
 
-        killed, elapsed, max_gap = asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+        killed, elapsed, gaps = asyncio.run(asyncio.wait_for(scenario(), timeout=30))
 
         self.assertTrue(killed)
-        self.assertLess(max_gap, elapsed / 2, f"the loop stalled {max_gap:.2f}s during a {elapsed:.2f}s kill")
+        self.assertEqual(len(launched), 1, "the kill did not launch its taskkill through asyncio")
+        self.assertGreaterEqual(elapsed, 0.9, "the stand-in kill did not run to completion")
+        self.assertGreater(len(gaps), 40, f"the loop ticked only {len(gaps)} times during a {elapsed:.2f}s kill")
+        # 16 ms is the Windows timer granularity; a blocking wait would show as ~1 s.
+        self.assertLess(max(gaps), 0.25, f"the loop stalled {max(gaps):.2f}s during a {elapsed:.2f}s kill")
 
     def test_kill_all_workers_kills_the_workers_concurrently(self) -> None:
         # On Windows each kill is a ~1 s taskkill, so Ctrl+C with N workers must
