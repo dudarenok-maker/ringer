@@ -60,6 +60,17 @@ class ExclusiveBindTests(unittest.TestCase):
         again = ReusableThreadingHTTPServer(("127.0.0.1", port), ringer.BaseHTTPRequestHandler)
         again.server_close()
 
+    def test_bind_does_no_reverse_dns_lookup(self) -> None:
+        # HTTPServer.server_bind calls socket.getfqdn() on the bound address. On
+        # a macOS host whose resolver is slow or offline that blocks for tens of
+        # seconds, and every run starts a Dashboard, so `ask` hung on CI.
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("reverse DNS lookup")):
+            server = ReusableThreadingHTTPServer(("127.0.0.1", 0), ringer.BaseHTTPRequestHandler)
+        self.addCleanup(server.server_close)
+        self.assertEqual("127.0.0.1", server.server_name)
+        self.assertEqual(server.server_address[1], server.server_port)
+        self.assertNotEqual(0, server.server_port)
+
     @unittest.skipUnless(sys.platform == "win32", "SO_REUSEADDR double-bind is Windows-specific")
     def test_windows_uses_exclusive_addr_not_reuse_addr(self) -> None:
         self.assertFalse(ReusableThreadingHTTPServer.allow_reuse_address)
