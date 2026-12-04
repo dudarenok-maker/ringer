@@ -11512,6 +11512,7 @@ class WindowsJob:
             self._kernel32.CloseHandle(handle)
 
 
+_JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _PROCESS_TERMINATE = 0x0001
@@ -11591,7 +11592,11 @@ def create_windows_job(pid: int) -> WindowsJob | None:
         process = None
         try:
             info = k32.ExtendedLimit()
-            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            # BREAKAWAY_OK lets only an explicit CREATE_BREAKAWAY_FROM_JOB child leave
+            # (the persistent HUD); ordinary children stay contained.
+            info.BasicLimitInformation.LimitFlags = (
+                _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            )
             if not k32.SetInformationJobObject(
                 job,
                 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
@@ -12528,15 +12533,26 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
                 # (python.exe) otherwise pops a new, briefly-visible console
                 # window on Windows even though it's meant to run silently in
                 # the background.
-                no_window_kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
-                subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), "hud", "--no-open", "--port", str(port)],
+                hud_cmd = [sys.executable, str(Path(__file__).resolve()), "hud", "--no-open", "--port", str(port)]
+                spawn_kwargs: dict[str, Any] = dict(
                     stdout=log_file,
                     stderr=log_file,
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
-                    **no_window_kwargs,
                 )
+                if sys.platform == "win32":
+                    # Started from inside a worker's kill-on-close job, the HUD would die
+                    # with it, so break away; retry without if an outer job forbids it.
+                    try:
+                        subprocess.Popen(
+                            hud_cmd,
+                            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                            **spawn_kwargs,
+                        )
+                    except OSError:
+                        subprocess.Popen(hud_cmd, creationflags=subprocess.CREATE_NO_WINDOW, **spawn_kwargs)
+                else:
+                    subprocess.Popen(hud_cmd, **spawn_kwargs)
         for _ in range(20):
             if hud_is_alive(port):
                 break

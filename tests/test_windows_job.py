@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -224,6 +225,67 @@ class WindowsJobProcessTests(unittest.IsolatedAsyncioTestCase):
                 ringer.release_windows_job(proc)
                 if child and pid_alive(child):
                     force_kill(child)
+
+    async def test_hud_started_inside_a_job_survives_the_job_release(self) -> None:
+        import socket
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            go, pidfile = tmpdir / "go", tmpdir / "hud.pid"
+            fake_hud = tmpdir / "fake_hud.py"
+            fake_hud.write_text(
+                "import os, time\n"
+                "open(os.environ['HUD_PID_FILE'], 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            # A ringer process running inside a worker's job: it starts the HUD the
+            # way `ringer.py ask` does, with the real ensure_hud_running.
+            parent = tmpdir / "parent.py"
+            parent.write_text(
+                "import importlib.util, os, sys, time, types\n"
+                "from pathlib import Path\n"
+                f"spec = importlib.util.spec_from_file_location('r', {str(ROOT / 'ringer.py')!r})\n"
+                "r = importlib.util.module_from_spec(spec); sys.modules['r'] = r; spec.loader.exec_module(r)\n"
+                f"go = Path({str(go)!r})\n"
+                "while not go.exists(): time.sleep(0.05)\n"
+                f"r.__file__ = {str(fake_hud)!r}\n"
+                f"r.ensure_hud_running(types.SimpleNamespace(hud_port={{PORT}}, state_dir=Path({str(tmpdir)!r})), open_browser=False)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            parent.write_text(parent.read_text(encoding="utf-8").replace("{PORT}", str(port)), encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k != "RINGER_NO_HUD"}
+            env["HUD_PID_FILE"] = str(pidfile)
+            ringer.prepare_windows_job()
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(parent),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+            hud = 0
+            try:
+                ringer.attach_windows_job(proc)
+                go.write_text("go")
+                self.assertTrue(
+                    await wait_until(lambda: pidfile.exists() and pidfile.read_text().strip() != "", 20),
+                    "the HUD stand-in never started",
+                )
+                hud = int(pidfile.read_text())
+                ringer.release_windows_job(proc)
+                await asyncio.wait_for(proc.wait(), timeout=10)
+                await asyncio.sleep(1)
+                self.assertTrue(pid_alive(hud), f"HUD {hud} was killed with the worker's job")
+            finally:
+                ringer.release_windows_job(proc)
+                if hud and pid_alive(hud):
+                    force_kill(hud)
 
     async def test_failed_assignment_fails_open_to_taskkill(self) -> None:
         k32 = ringer._windows_kernel32()
