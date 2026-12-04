@@ -10590,6 +10590,10 @@ class RingerRunner:
                 if proc.returncode is not None:
                     self.active_processes.pop(proc.pid, None)
             finally:
+                # Cancelled mid-run: kill the live tree (an escaped child is only
+                # reachable through it) before the release closes the job.
+                if proc.returncode is None:
+                    await kill_process_group(proc)
                 release_windows_job(proc)
         output_tail = capture.text()
         tokens = parse_token_count(output_tail, engine.token_regex)

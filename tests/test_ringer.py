@@ -862,6 +862,75 @@ class RingerCliTests(unittest.TestCase):
         self.assertTrue(cancelled, "cancelling _run_check did not raise CancelledError")
         self.assertFalse(alive, f"check {pid} kept running after _run_check was cancelled")
 
+    @unittest.skipUnless(sys.platform == "win32", "Job Objects are Windows-only")
+    def test_cancelled_worker_kills_a_child_that_escaped_the_job(self) -> None:
+        # The child exists before the job is attached, so it is not in the job; the
+        # cancel path must kill the live tree before the finally closes the job.
+        child_code = 'import os,time;open("child.pid","w").write(str(os.getpid()));time.sleep(60)'
+        manifest_path = self.write_manifest(
+            "worker-escaped-cancel",
+            self.manifest(
+                "worker-escaped-cancel",
+                {
+                    "key": "escaped",
+                    "engine": "spec_shell",
+                    "spec": (
+                        "import subprocess,sys,time;"
+                        f"subprocess.Popen([sys.executable,'-c','{child_code}']);time.sleep(60)"
+                    ),
+                    "timeout_s": 60,
+                    "check": CHECK_PASS,
+                },
+            ),
+        )
+        runner = ringer.RingerRunner(
+            ringer.Manifest.from_path(manifest_path),
+            ringer.AppConfig.load(self.config_path),
+            "test-runner",
+            dashboard_enabled=False,
+        )
+        runtime = runner.runtimes[0]
+        child_pid_file = runtime.taskdir / "child.pid"
+        real_attach = ringer.attach_windows_job
+
+        def late_attach(proc: object) -> None:
+            # Hold the loop until the worker's child exists, so it escapes the job.
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if child_pid_file.exists() and child_pid_file.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.05)
+            real_attach(proc)
+
+        async def scenario() -> tuple[int, bool]:
+            prepared, error = await runner._prepare_taskdir(runtime)
+            self.assertTrue(prepared, error)
+            with unittest.mock.patch.object(ringer, "attach_windows_job", late_attach):
+                task = asyncio.create_task(runner._run_worker(runtime, runtime.task.spec, 1))
+                while runtime.worker_pid is None:
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.5)
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await runner.kill_all_workers()
+            child = int(child_pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            while ringer.pid_is_alive(child) and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            return child, ringer.pid_is_alive(child)
+
+        child, alive = 0, False
+        try:
+            child, alive = asyncio.run(scenario())
+        finally:
+            runner.logger.close()
+            with contextlib.suppress(OSError, ValueError):
+                leftover = int(child_pid_file.read_text(encoding="utf-8"))
+                if ringer.pid_is_alive(leftover):
+                    os.kill(leftover, signal.SIGTERM)
+        self.assertFalse(alive, f"child {child} survived the worker's cancellation")
+
     def test_worker_timeout_is_bounded_and_a_surviving_worker_stays_killable(self) -> None:
         # The worker-path twin of the check test above: with both kills disarmed,
         # the post-kill wait must still be bounded, and the surviving worker must
