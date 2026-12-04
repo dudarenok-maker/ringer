@@ -159,10 +159,12 @@ class WindowsJobProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expected, ctypes.sizeof(k32.ExtendedLimit))
 
     async def spawn_orphaning_check(self, pidfile: Path) -> asyncio.subprocess.Process:
-        command = f'"{sys.executable}" -c "{LAUNCHER}" "{pidfile}"'
+        # Exec the launcher directly: it is then the job's root, so its own sleep
+        # really does keep the grandchild spawn after the assignment (behind cmd.exe
+        # the launcher would be a first child that can itself escape the job).
         ringer.prepare_windows_job()
-        return await asyncio.create_subprocess_shell(
-            command,
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-c", LAUNCHER, str(pidfile),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
