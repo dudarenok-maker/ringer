@@ -12290,7 +12290,7 @@ def install_agent(project: bool = False) -> int:
     print(f"Installed ringer agent for {scope} scope.")
     print(f"Skill: {skill_target}")
     if changed:
-        print(f"Hooks: added PreToolUse Bash and PostToolUse Edit|Write in {settings_path}")
+        print(f"Hooks: added or updated PreToolUse Bash and PostToolUse Edit|Write in {settings_path}")
     else:
         print(f"Hooks: already present in {settings_path}")
     return 0
