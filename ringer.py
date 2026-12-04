@@ -41,7 +41,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
 # ringer_pid.py is a sibling module; -I, -P, PYTHONSAFEPATH and by-path loaders
@@ -11952,6 +11952,13 @@ def ringer_skill_source() -> Path:
 
 def ringer_hook_command(action: str) -> str:
     hook_path = repo_root() / "hooks" / "ringer_nudge.py"
+    if os.name == "nt":
+        # python3 is missing or the Microsoft Store stub on Windows, so use the
+        # interpreter running this install. Claude Code runs hook commands
+        # through Git Bash there: forward-slash paths in double quotes work in
+        # bash and in cmd.exe alike, and survive spaces in either path.
+        interpreter = PureWindowsPath(sys.executable).as_posix()
+        return f'"{interpreter}" "{hook_path.as_posix()}" {action}'
     return f"python3 {shlex.quote(str(hook_path))} {action}"
 
 

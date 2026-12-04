@@ -172,5 +172,74 @@ class AgentInstallTests(unittest.TestCase):
         self.assertEqual([], self.ringer_handlers(settings))
 
 
+class HookCommandShapeTests(unittest.TestCase):
+    def import_ringer(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import ringer
+        finally:
+            sys.path.remove(str(ROOT))
+        return ringer
+
+    def test_windows_uses_the_running_interpreter_with_quoted_forward_slash_paths(self) -> None:
+        from pathlib import PureWindowsPath
+        from unittest import mock
+
+        ringer = self.import_ringer()
+        fake_root = PureWindowsPath(r"C:\Users\A User\Ringer Tool")
+        fake_python = r"C:\Program Files\Python312\python.exe"
+        with mock.patch.object(ringer.os, "name", "nt"), \
+                mock.patch.object(ringer, "repo_root", return_value=fake_root), \
+                mock.patch.object(ringer.sys, "executable", fake_python):
+            command = ringer.ringer_hook_command("pre-bash")
+        self.assertEqual(
+            '"C:/Program Files/Python312/python.exe" '
+            '"C:/Users/A User/Ringer Tool/hooks/ringer_nudge.py" pre-bash',
+            command,
+        )
+        self.assertTrue(ringer.hook_command_contains({"command": command}))
+
+    def test_posix_keeps_the_python3_command_unchanged(self) -> None:
+        from pathlib import PurePosixPath
+        from unittest import mock
+
+        ringer = self.import_ringer()
+        with mock.patch.object(ringer.os, "name", "posix"), \
+                mock.patch.object(ringer, "repo_root", return_value=PurePosixPath("/opt/my ringer")):
+            command = ringer.ringer_hook_command("post-edit")
+        self.assertEqual("python3 '/opt/my ringer/hooks/ringer_nudge.py' post-edit", command)
+
+    def test_old_python3_entry_is_still_recognised(self) -> None:
+        ringer = self.import_ringer()
+        old = {"command": "python3 /x/hooks/ringer_nudge.py pre-bash"}
+        self.assertTrue(ringer.hook_command_contains(old))
+
+    @unittest.skipUnless(sys.platform == "win32", "runs the Windows command shape")
+    def test_windows_command_launches_the_hook_through_bash(self) -> None:
+        import shutil
+
+        bash = shutil.which("bash")
+        if bash is None:
+            # Claude Code's own Git Bash, when it is not on PATH.
+            git = shutil.which("git")
+            candidate = Path(git).parents[1] / "bin" / "bash.exe" if git else None
+            bash = str(candidate) if candidate and candidate.exists() else None
+        if bash is None:
+            self.skipTest("no bash on PATH")
+        ringer = self.import_ringer()
+        command = ringer.ringer_hook_command("pre-bash")
+        payload = json.dumps({"tool_input": {"command": "ls"}})
+        proc = subprocess.run(
+            [bash, "-c", command],
+            input=payload,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertNotIn("not found", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
