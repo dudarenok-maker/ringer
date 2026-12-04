@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,6 +28,35 @@ sys.modules[SPEC.name] = ringer
 SPEC.loader.exec_module(ringer)
 
 
+def py_check(code: str) -> str:
+    """A check/worker command that means the same under cmd.exe and /bin/sh.
+
+    Ringer runs checks through the platform shell, so POSIX-only idioms
+    (`test`, `$(...)`, `{ ...; }`) do not survive Windows. `code` must not
+    contain double quotes, `$`, backticks, `%` or backslashes - single-quote
+    string literals inside it.
+    """
+    return f'"{sys.executable}" -c "{code}"'
+
+
+async def disarmed_kill(_proc: object) -> None:
+    """Stands in for terminate_process_group / kill_process_group when a test needs the kill to miss."""
+
+
+CHECK_PASS = py_check("pass")
+CHECK_OUT_IS_DONE = py_check(
+    "import pathlib,sys;p=pathlib.Path('out.txt');"
+    "sys.exit(0 if p.is_file() and p.read_text().rstrip(chr(10))=='done' else 1)"
+)
+CHECK_OUT_EXISTS = py_check("import os,sys;sys.exit(0 if os.path.isfile('out.txt') else 1)")
+# Mirrors: actual=$(cat out.txt 2>/dev/null); test "$actual" = expected || { echo ...; exit 1; }
+CHECK_OUT_IS_EXPECTED_ELSE_SAY_SO = py_check(
+    "import pathlib,sys;p=pathlib.Path('out.txt');"
+    "a=p.read_text().rstrip(chr(10)) if p.is_file() else '';"
+    "a=='expected' or (print('expected=expected actual='+a),sys.exit(1))"
+)
+
+
 class RingerCliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="ringer-test-")
@@ -35,13 +66,25 @@ class RingerCliTests(unittest.TestCase):
         self.state_dir = self.root / "state"
         self.write_config(
             {
-                "write_done": ["-c", "printf done > out.txt"],
-                "write_empty": ["-c", ": > out.txt"],
-                "write_wrong_file": ["-c", "printf done > wrong.txt"],
-                "sleep_then_write": ["-c", "echo $$ > worker.pid; sleep 30; printf done > out.txt"],
-                "ignore_term": ["-c", "trap '' TERM; echo $$ > worker.pid; while :; do sleep 1; done"],
+                "write_done": ["-c", "open('out.txt','w').write('done')"],
+                "write_empty": ["-c", "open('out.txt','w').close()"],
+                "write_wrong_file": ["-c", "open('wrong.txt','w').write('done')"],
+                "sleep_then_write": [
+                    "-c",
+                    "import os,time;open('worker.pid','w').write(str(os.getpid()));"
+                    "time.sleep(30);open('out.txt','w').write('done')",
+                ],
+                "ignore_term": [
+                    "-c",
+                    "import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                    "open('worker.pid','w').write(str(os.getpid()));"
+                    "any(time.sleep(1) for _ in iter(int,1))",
+                ],
                 "spec_shell": ["-c", "{spec}"],
-                "token_printer": ["-c", "printf done > out.txt; echo 'tokens used: 1,234'"],
+                "token_printer": [
+                    "-c",
+                    "open('out.txt','w').write('done');print('tokens used: 1,234')",
+                ],
             }
         )
 
@@ -63,7 +106,7 @@ class RingerCliTests(unittest.TestCase):
             lines.extend(
                 [
                     f"[engines.{name}]",
-                    'bin = "/bin/sh"',
+                    f'bin = "{Path(sys.executable).as_posix()}"',
                     f"args_template = {json.dumps(args_template)}",
                     "sandbox_args = []",
                     "full_access_args = []",
@@ -161,11 +204,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "write_done",
                     "spec": "Write done.",
                     "expect_files": ["out.txt"],
-                    "check": (
-                        'actual=$(cat out.txt 2>/dev/null); '
-                        'test "$actual" = expected || '
-                        '{ echo "expected=expected actual=$actual"; exit 1; }'
-                    ),
+                    "check": CHECK_OUT_IS_EXPECTED_ELSE_SAY_SO,
                 },
             ),
         )
@@ -189,7 +228,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "write_wrong_file",
                     "spec": "Write the wrong file.",
                     "expect_files": ["out.txt"],
-                    "check": "true",
+                    "check": CHECK_PASS,
                 },
             ),
         )
@@ -212,7 +251,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "write_empty",
                     "spec": "Write an empty file.",
                     "expect_files": ["out.txt"],
-                    "check": "test -f out.txt",
+                    "check": CHECK_OUT_EXISTS,
                 },
             ),
         )
@@ -235,7 +274,7 @@ class RingerCliTests(unittest.TestCase):
                     "spec": "Sleep too long.",
                     "expect_files": ["out.txt"],
                     "timeout_s": 1,
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -246,8 +285,17 @@ class RingerCliTests(unittest.TestCase):
         rows = self.read_rows()
         self.assertEqual([row["verdict"] for row in rows], ["TIMEOUT", "TIMEOUT"])
         self.assertIn("retry=true", rows[1]["notes"])
-        self.assertIn("worker_returncode=-15", rows[0]["notes"])
+        # terminate_process_group is killpg(SIGTERM) on POSIX (-15); on Windows it
+        # falls back to Process.terminate(), which exits the worker with code 1.
+        expected_returncode = 1 if sys.platform == "win32" else -15
+        self.assertIn(f"worker_returncode={expected_returncode}", rows[0]["notes"])
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "ringer.py's graceful-shutdown path is loop.add_signal_handler(SIGTERM), which asyncio "
+        "does not support on Windows (NotImplementedError, suppressed), and Popen.send_signal(SIGTERM) "
+        "there is TerminateProcess, so the shutdown cleanup under test cannot run",
+    )
     def test_sigterm_cleans_up_active_worker_and_finishes_state(self) -> None:
         manifest = self.write_manifest(
             "sigterm",
@@ -259,7 +307,7 @@ class RingerCliTests(unittest.TestCase):
                     "spec": "Sleep until terminated.",
                     "expect_files": ["out.txt"],
                     "timeout_s": 30,
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -306,6 +354,12 @@ class RingerCliTests(unittest.TestCase):
         self.assertEqual(state["summary"]["fail"], 1)
         self.assertEqual(state["tasks"][0]["status"], "fail")
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "ringer.py's graceful-shutdown path is loop.add_signal_handler(SIGTERM), which asyncio "
+        "does not support on Windows (NotImplementedError, suppressed), and Popen.send_signal(SIGTERM) "
+        "there is TerminateProcess, so the shutdown cleanup under test cannot run",
+    )
     def test_second_signal_during_shutdown_does_not_cancel_cleanup(self) -> None:
         manifest = self.write_manifest(
             "resignal",
@@ -317,7 +371,7 @@ class RingerCliTests(unittest.TestCase):
                     "spec": "Ignore SIGTERM until killed.",
                     "expect_files": ["out.txt"],
                     "timeout_s": 30,
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -377,9 +431,9 @@ class RingerCliTests(unittest.TestCase):
                 {
                     "key": "custom",
                     "engine": "spec_shell",
-                    "spec": "printf done > out.txt",
+                    "spec": "open('out.txt','w').write('done')",
                     "expect_files": ["out.txt"],
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -399,7 +453,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "token_printer",
                     "spec": "Print token count.",
                     "expect_files": ["out.txt"],
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -447,7 +501,7 @@ class RingerCliTests(unittest.TestCase):
                         "engine": "write_done",
                         "spec": "Write done.",
                         "expect_files": ["out.txt"],
-                        "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                        "check": CHECK_OUT_IS_DONE,
                     }
                 ],
             },
@@ -498,7 +552,7 @@ class RingerCliTests(unittest.TestCase):
                         "engine": "write_done",
                         "spec": "Cannot prepare.",
                         "expect_files": ["out.txt"],
-                        "check": "true",
+                        "check": CHECK_PASS,
                     }
                 ],
             },
@@ -555,7 +609,7 @@ class RingerCliTests(unittest.TestCase):
         # The per-run dashboard this test originally exercised was replaced by
         # the persistent Ringside hud; the surviving contract is the state
         # file: a completed run must land finished with the right summary.
-        self.write_config({"slow": ["-c", "sleep 1; printf done > out.txt"]})
+        self.write_config({"slow": ["-c", "import time;time.sleep(1);open('out.txt','w').write('done')"]})
         manifest = self.write_manifest(
             "dashboard",
             self.manifest(
@@ -565,7 +619,7 @@ class RingerCliTests(unittest.TestCase):
                     "engine": "slow",
                     "spec": "Slow enough to serve state.",
                     "expect_files": ["out.txt"],
-                    "check": 'test "$(cat out.txt 2>/dev/null)" = done',
+                    "check": CHECK_OUT_IS_DONE,
                 },
             ),
         )
@@ -585,7 +639,7 @@ class RingerCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ringer-check-timeout-") as tmp:
             try:
                 returncode, timed_out, output = asyncio.run(
-                    ringer.Verifier._run_check("sleep 5", Path(tmp))
+                    ringer.Verifier._run_check(py_check("import time;time.sleep(5)"), Path(tmp))
                 )
             finally:
                 ringer.CHECK_TIMEOUT_S = original_timeout
@@ -593,6 +647,435 @@ class RingerCliTests(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertNotEqual(returncode, 0)
         self.assertIn("[ringer.py] check timed out after 1s", output)
+
+    def test_check_timeout_kills_a_grandchild_that_holds_the_pipe(self) -> None:
+        # Observed in review: on Windows the timeout killed only cmd.exe; the
+        # check's own process kept stdout open and the final communicate() waited
+        # for it with no bound, so CHECK_TIMEOUT_S did not bound the run.
+        # 3 s, not 1: the check's Python must start and write child.pid before
+        # the deadline, which took over 1 s under load in review.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 3
+        # A surviving grandchild (the failure mode) still has the dir as its cwd.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-grandchild-", ignore_cleanup_errors=True) as tmp:
+            check = py_check(
+                "import subprocess,sys,time;"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
+                "open('child.pid','w').write(str(p.pid));p.wait()"
+            )
+            started = time.monotonic()
+            try:
+                returncode, timed_out, output = asyncio.run(
+                    # The check path's Windows worst case is 3 + 10 + 5 + 10 + 5 = 33 s; an
+                    # unbounded wait would hang on the 120 s grandchild.
+                    asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=60)
+                )
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+            elapsed = time.monotonic() - started
+            child_pid = int((Path(tmp) / "child.pid").read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            while ringer.pid_is_alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            child_alive = ringer.pid_is_alive(child_pid)
+            if child_alive:
+                with contextlib.suppress(OSError):
+                    os.kill(child_pid, signal.SIGTERM)
+
+        self.assertLess(elapsed, 45, output)
+        self.assertTrue(timed_out)
+        self.assertNotEqual(returncode, 0)
+        self.assertIn("[ringer.py] check timed out after 3s", output)
+        self.assertFalse(child_alive, f"grandchild {child_pid} outlived the check timeout")
+
+    def test_check_timeout_wait_is_bounded_even_if_the_kill_misses(self) -> None:
+        # Backstop for the above: with both kills disarmed, a process holding the
+        # pipe must still not make the post-kill communicate() wait forever.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 1
+        # The disarmed shell may outlive the cleanup kill by a moment on Windows.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-unbounded-", ignore_cleanup_errors=True) as tmp:
+            check = py_check("import os,time;open('check.pid','w').write(str(os.getpid()));time.sleep(40)")
+            started = time.monotonic()
+            try:
+                with unittest.mock.patch.object(ringer, "terminate_process_group", disarmed_kill), \
+                        unittest.mock.patch.object(ringer, "kill_process_group", disarmed_kill):
+                    _, timed_out, output = asyncio.run(
+                        asyncio.wait_for(ringer.Verifier._run_check(check, Path(tmp)), timeout=30)
+                    )
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(int((Path(tmp) / "check.pid").read_text(encoding="utf-8")), signal.SIGTERM)
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 20, output)
+        self.assertTrue(timed_out)
+        self.assertIn("[ringer.py] check timed out after 1s", output)
+
+    def test_check_timeout_keeps_the_output_printed_before_the_deadline(self) -> None:
+        # Observed in review: communicate() was cancelled at the deadline, which
+        # threw away what the check had already printed, so the retry prompt
+        # learned only that the check timed out, not where it hung. The noise
+        # before the marker is longer than the excerpt, so a head-kept excerpt
+        # would drop both the marker and the timeout line.
+        # 3 s, not 1: the marker must be printed before the deadline, and the
+        # check's Python took over 1 s to start under load in review.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 3
+        with tempfile.TemporaryDirectory(prefix="ringer-check-partial-", ignore_cleanup_errors=True) as tmp:
+            check = py_check(
+                "import sys,time;print('x'*3000);print('MARKER-BEFORE-DEADLINE');"
+                "sys.stdout.flush();time.sleep(10)"
+            )
+            task = ringer.TaskSpec(key="partial", spec="Spec.", check=check)
+            try:
+                # Above the check path's Windows worst case (3 + 10 + 5 + 10 + 5 = 33 s).
+                verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=60))
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+            failure_context = ringer.build_failure_context(Path(tmp) / "no-worker.log", verify.raw_output_excerpt)
+
+        self.assertTrue(verify.check_timed_out)
+        excerpt = verify.raw_output_excerpt
+        self.assertIn("MARKER-BEFORE-DEADLINE", excerpt)
+        self.assertIn("[ringer.py] check timed out after 3s", excerpt)
+        self.assertLess(excerpt.index("MARKER-BEFORE-DEADLINE"), excerpt.index("check timed out"))
+        self.assertIn("MARKER-BEFORE-DEADLINE", failure_context)
+
+    def test_timed_out_check_excerpt_still_starts_with_the_missing_files_line(self) -> None:
+        # Observed in review: the tail-kept excerpt was cut from the joined
+        # string, so once the check printed ~2 KB the verifier's own
+        # missing-files line fell off its front.
+        original_timeout = ringer.CHECK_TIMEOUT_S
+        ringer.CHECK_TIMEOUT_S = 3
+        with tempfile.TemporaryDirectory(prefix="ringer-check-missing-", ignore_cleanup_errors=True) as tmp:
+            check = py_check("import sys,time;print('x'*3000);print('HUNG-HERE');sys.stdout.flush();time.sleep(10)")
+            task = ringer.TaskSpec(key="missing", spec="Spec.", check=check, expect_files=("out.txt",))
+            try:
+                verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=60))
+            finally:
+                ringer.CHECK_TIMEOUT_S = original_timeout
+            failure_context = ringer.build_failure_context(Path(tmp) / "no-worker.log", verify.raw_output_excerpt)
+
+        excerpt = verify.raw_output_excerpt
+        self.assertTrue(verify.check_timed_out)
+        self.assertTrue(excerpt.startswith("[ringer] missing expected files: out.txt\n"), excerpt[:200])
+        self.assertIn("HUNG-HERE", excerpt)
+        self.assertTrue(excerpt.endswith("[ringer.py] check timed out after 3s\n"), excerpt[-200:])
+        self.assertLessEqual(len(excerpt), 2000)
+        self.assertIn("[ringer] missing expected files: out.txt", failure_context)
+
+    def test_finished_check_excerpt_keeps_its_head_past_the_capture_cap(self) -> None:
+        # Observed in review: the 1 MB rolling capture dropped the start of a
+        # long finished check, so its excerpt began 1 MB before the end instead
+        # of at the first error.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-long-") as tmp:
+            check = py_check(
+                "import sys;print('FIRST-ERROR: foo.c:1: undefined symbol');"
+                "sys.stdout.write('z'*1200000);sys.stdout.flush();sys.exit(1)"
+            )
+            task = ringer.TaskSpec(key="long", spec="Spec.", check=check)
+            verify = asyncio.run(asyncio.wait_for(ringer.Verifier().verify(task, Path(tmp)), timeout=60))
+
+        self.assertFalse(verify.check_timed_out)
+        self.assertEqual(verify.check_returncode, 1)
+        self.assertTrue(verify.raw_output_excerpt.startswith("FIRST-ERROR: foo.c:1"), verify.raw_output_excerpt[:80])
+        self.assertEqual(len(verify.raw_output_excerpt), 2000)
+
+    def test_rolling_capture_keeps_head_and_tail_and_marks_the_gap(self) -> None:
+        capture = ringer.RollingBytes(max_bytes=10, head_bytes=4)
+        capture.extend(b"abcdef")
+        capture.extend(b"ghijklmnop")
+        self.assertEqual(capture.text(), "abcd\n[ringer.py] 2 bytes of output omitted\nghijklmnop")
+        # Head and tail meet: nothing was lost, so no gap marker.
+        joined = ringer.RollingBytes(max_bytes=10, head_bytes=4)
+        joined.extend(b"abcdefghijkl")
+        self.assertEqual(joined.text(), "abcdefghijkl")
+        # Without a head buffer the capture is the plain tail, as before.
+        plain = ringer.RollingBytes(max_bytes=10)
+        plain.extend(b"abcdefghijkl")
+        self.assertEqual(plain.text(), "cdefghijkl")
+
+    def test_shortened_excerpt_of_a_timed_out_check_keeps_the_missing_line_and_the_tail(self) -> None:
+        # The steering row and run_baseline show less than the whole excerpt; for
+        # a timed-out check that must be where it hung, not the start of the window.
+        body = "x" * 1500 + "\nHUNG-HERE\n[ringer.py] check timed out after 60s\n"
+        timed_out = ringer.VerifyResult(
+            ok=False,
+            check_returncode=1,
+            check_timed_out=True,
+            raw_output_excerpt="[ringer] missing expected files: out.txt\n" + body,
+            missing_files=("out.txt",),
+        )
+        short = ringer.shorten_check_excerpt(timed_out, 500)
+        self.assertEqual(len(short), 500)
+        self.assertTrue(short.startswith("[ringer] missing expected files: out.txt\n"), short)
+        self.assertTrue(short.endswith("HUNG-HERE\n[ringer.py] check timed out after 60s\n"), short)
+        self.assertEqual(
+            ringer.check_excerpt_lines(timed_out, 3),
+            ["[ringer] missing expected files: out.txt", "HUNG-HERE", "[ringer.py] check timed out after 60s"],
+        )
+        finished = ringer.VerifyResult(
+            ok=False, check_returncode=1, check_timed_out=False, raw_output_excerpt="a\nb\nc\nd\n" + "y" * 900
+        )
+        self.assertEqual(ringer.shorten_check_excerpt(finished, 500), finished.raw_output_excerpt[:500])
+        self.assertEqual(ringer.check_excerpt_lines(finished, 3), ["a", "b", "c"])
+
+    def test_cancelling_a_running_check_kills_it(self) -> None:
+        # Observed in review: Ctrl+C cancels _run_check, but kill_all_workers
+        # reaches only workers, and the check runs in its own session, so the
+        # check's process kept running after ringer exited.
+        with tempfile.TemporaryDirectory(prefix="ringer-check-cancel-", ignore_cleanup_errors=True) as tmp:
+            pid_file = Path(tmp) / "check.pid"
+            check = py_check("import os,time;open('check.pid','w').write(str(os.getpid()));time.sleep(60)")
+
+            async def scenario() -> bool:
+                task = asyncio.create_task(ringer.Verifier._run_check(check, Path(tmp)))
+                deadline = time.monotonic() + 30
+                while not (pid_file.is_file() and pid_file.read_text(encoding="utf-8")):
+                    self.assertLess(time.monotonic(), deadline, "the check never started")
+                    await asyncio.sleep(0.05)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    return True
+                return False
+
+            pid = None
+            try:
+                cancelled = asyncio.run(asyncio.wait_for(scenario(), timeout=60))
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                deadline = time.monotonic() + 5
+                while ringer.pid_is_alive(pid) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                alive = ringer.pid_is_alive(pid)
+            finally:
+                if pid is None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pid = int(pid_file.read_text(encoding="utf-8"))
+                if pid is not None and ringer.pid_is_alive(pid):
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, signal.SIGTERM)
+
+        self.assertTrue(cancelled, "cancelling _run_check did not raise CancelledError")
+        self.assertFalse(alive, f"check {pid} kept running after _run_check was cancelled")
+
+    def test_worker_timeout_is_bounded_and_a_surviving_worker_stays_killable(self) -> None:
+        # The worker-path twin of the check test above: with both kills disarmed,
+        # the post-kill wait must still be bounded, and the surviving worker must
+        # stay in active_processes so kill_all_workers (Ctrl+C) can still reach it.
+        manifest_path = self.write_manifest(
+            "worker-survivor",
+            self.manifest(
+                "worker-survivor",
+                {
+                    "key": "survivor",
+                    "engine": "spec_shell",
+                    "spec": "import os,time;open('worker.pid','w').write(str(os.getpid()));time.sleep(60)",
+                    "timeout_s": 1,
+                    "check": CHECK_PASS,
+                },
+            ),
+        )
+        runner = ringer.RingerRunner(
+            ringer.Manifest.from_path(manifest_path),
+            ringer.AppConfig.load(self.config_path),
+            "test-runner",
+            dashboard_enabled=False,
+        )
+        runtime = runner.runtimes[0]
+        worker_pid_file = runtime.taskdir / "worker.pid"
+
+        async def scenario() -> tuple[object, float, bool, bool]:
+            prepared, error = await runner._prepare_taskdir(runtime)
+            self.assertTrue(prepared, error)
+            started = time.monotonic()
+            with unittest.mock.patch.object(ringer, "terminate_process_group", disarmed_kill), \
+                    unittest.mock.patch.object(ringer, "kill_process_group", disarmed_kill):
+                worker = await asyncio.wait_for(runner._run_worker(runtime, runtime.task.spec, 1), timeout=45)
+            elapsed = time.monotonic() - started
+            proc = runner.active_processes.get(runtime.worker_pid)
+            tracked = proc is not None
+            if proc is not None:
+                await runner.kill_all_workers()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=10)
+            pid = int(worker_pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            while ringer.pid_is_alive(pid) and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            return worker, elapsed, tracked, ringer.pid_is_alive(pid)
+
+        try:
+            worker, elapsed, tracked, alive_after_kill_all = asyncio.run(scenario())
+        finally:
+            runner.logger.close()
+            with contextlib.suppress(OSError, ValueError):
+                leftover = int(worker_pid_file.read_text(encoding="utf-8"))
+                # Only if it is still alive: on Windows os.kill is TerminateProcess,
+                # and a pid the test already saw exit may now be someone else's.
+                if ringer.pid_is_alive(leftover):
+                    os.kill(leftover, signal.SIGTERM)
+                    # Its cwd is under the temp dir, which tearDown removes.
+                    deadline = time.monotonic() + 5
+                    while ringer.pid_is_alive(leftover) and time.monotonic() < deadline:
+                        time.sleep(0.1)
+
+        self.assertTrue(worker.timed_out)
+        self.assertLess(elapsed, 25)
+        self.assertTrue(tracked, "a worker that outlived its kills was dropped from active_processes")
+        self.assertFalse(alive_after_kill_all, "kill_all_workers did not reach the surviving worker")
+
+    @unittest.skipUnless(os.name == "nt", "taskkill is the Windows kill path; POSIX uses killpg")
+    def test_windows_tree_kill_does_not_block_the_event_loop(self) -> None:
+        # Observed in review: taskkill ran through a blocking subprocess.run for
+        # ~0.9 s per call (10 s allowed), stalling every other task's reads and timers.
+        # A real taskkill can finish in 0.03 s on a fast runner, shorter than one 16 ms
+        # Windows timer tick, so it cannot tell blocking from non-blocking. The launch is
+        # swapped for a 1 s stand-in so the kill is always slow enough to discriminate.
+        real_exec = asyncio.create_subprocess_exec
+
+        async def slow_taskkill(program: str, *args: str, **kwargs: object) -> asyncio.subprocess.Process:
+            if Path(program).name.lower() != "taskkill.exe":
+                return await real_exec(program, *args, **kwargs)
+            launched.append(program)
+            return await real_exec(sys.executable, "-c", "import time;time.sleep(1.0)", **kwargs)
+
+        launched: list[str] = []
+
+        async def scenario() -> tuple[bool, float, list[float]]:
+            proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time;time.sleep(30)")
+            gaps: list[float] = []
+            done = asyncio.Event()
+
+            async def ticker() -> None:
+                last = time.monotonic()
+                while not done.is_set():
+                    await asyncio.sleep(0.01)
+                    now = time.monotonic()
+                    gaps.append(now - last)
+                    last = now
+
+            tick = asyncio.create_task(ticker())
+            await asyncio.sleep(0.05)
+            gaps.clear()
+            started = time.monotonic()
+            try:
+                with unittest.mock.patch.object(asyncio, "create_subprocess_exec", slow_taskkill):
+                    killed = await ringer.kill_windows_process_tree(proc)
+            finally:
+                elapsed = time.monotonic() - started
+                done.set()
+                await tick
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+            return killed, elapsed, gaps
+
+        killed, elapsed, gaps = asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+
+        self.assertTrue(killed)
+        self.assertEqual(len(launched), 1, "the kill did not launch its taskkill through asyncio")
+        self.assertGreaterEqual(elapsed, 0.9, "the stand-in kill did not run to completion")
+        self.assertGreater(len(gaps), 40, f"the loop ticked only {len(gaps)} times during a {elapsed:.2f}s kill")
+        # 16 ms is the Windows timer granularity; a blocking wait would show as ~1 s.
+        self.assertLess(max(gaps), 0.25, f"the loop stalled {max(gaps):.2f}s during a {elapsed:.2f}s kill")
+
+    def test_kill_all_workers_kills_the_workers_concurrently(self) -> None:
+        # On Windows each kill is a ~1 s taskkill, so Ctrl+C with N workers must
+        # not pay N of them one after another, in either stage.
+        running = {"terminate": 0, "kill": 0}
+        peak = {"terminate": 0, "kill": 0}
+
+        def slow(stage: str) -> object:
+            async def fake(_proc: object) -> None:
+                running[stage] += 1
+                peak[stage] = max(peak[stage], running[stage])
+                await asyncio.sleep(0.2)
+                running[stage] -= 1
+
+            return fake
+
+        procs = {pid: unittest.mock.Mock(returncode=None) for pid in (101, 102, 103)}
+        runner = unittest.mock.Mock(active_processes=procs)
+        with unittest.mock.patch.object(ringer, "terminate_process_group", slow("terminate")), \
+                unittest.mock.patch.object(ringer, "kill_process_group", slow("kill")):
+            asyncio.run(asyncio.wait_for(ringer.RingerRunner.kill_all_workers(runner), timeout=30))
+
+        self.assertEqual(peak, {"terminate": 3, "kill": 3})
+
+    def test_dry_run_command_redirects_stdin_from_the_platform_null_device(self) -> None:
+        # The dry-run line is meant to be pasted; cmd.exe and PowerShell have no
+        # /dev/null (cmd answers "The system cannot find the path specified.").
+        manifest = self.write_manifest(
+            "dry-null",
+            self.manifest(
+                "dry-null",
+                {
+                    "key": "dry",
+                    "engine": "write_done",
+                    "spec": "Write done.",
+                    "expect_files": ["out.txt"],
+                    "check": CHECK_OUT_IS_DONE,
+                },
+            ),
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", str(RINGER_PATH), "--config", str(self.config_path), "run", str(manifest),
+             "--dry-run", "--no-dashboard"],
+            cwd=ROOT,
+            env=self.isolated_env(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        [line] = [l for l in result.stdout.splitlines() if l.strip().startswith("command:")]
+        null_device = "NUL" if os.name == "nt" else "/dev/null"
+        self.assertTrue(line.endswith(f" < {null_device}"), line)
+
+    def test_worker_log_command_line_round_trips_through_the_backfill_parser(self) -> None:
+        # scripts/backfill_model_from_logs.py reads the `command:` line with POSIX
+        # shlex.split on every platform, so Windows-shell quoting there broke it:
+        # a bare backslash path is mangled and a bare `'` raises "No closing quotation".
+        windows_tokens = [r"--dir=C:\Users\O'Brien\repo", r"C:\plain\path"]
+        self.write_config(
+            {"pathy": ["-c", "open('out.txt','w').write('done')", "-m", "openrouter/acme/small", *windows_tokens]}
+        )
+        manifest = self.write_manifest(
+            "log-line",
+            self.manifest(
+                "log-line",
+                {
+                    "key": "pathy",
+                    "engine": "pathy",
+                    "spec": "Write done.",
+                    "expect_files": ["out.txt"],
+                    "check": CHECK_OUT_IS_DONE,
+                },
+            ),
+        )
+
+        result = self.run_ringer(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        log = self.root / "work-log-line" / "pathy" / "worker.log"
+        backfill_spec = importlib.util.spec_from_file_location(
+            "backfill_module", ROOT / "scripts" / "backfill_model_from_logs.py"
+        )
+        assert backfill_spec is not None and backfill_spec.loader is not None
+        backfill = importlib.util.module_from_spec(backfill_spec)
+        backfill_spec.loader.exec_module(backfill)
+        self.assertEqual(("openrouter/acme/small", None), backfill.model_from_command_log(log))
+        [line] = [l for l in log.read_text(encoding="utf-8").splitlines() if l.startswith(backfill.COMMAND_PREFIX)]
+        tokens = shlex.split(line[len(backfill.COMMAND_PREFIX):])
+        for token in windows_tokens:
+            self.assertIn(token, tokens, line)
 
     def test_token_count_parser_accepts_colon_and_newline_formats(self) -> None:
         self.assertEqual(ringer.parse_token_count("tokens used: 1,234", r"tokens\s+used\s*:?\s*([0-9][0-9,]*)"), 1234)

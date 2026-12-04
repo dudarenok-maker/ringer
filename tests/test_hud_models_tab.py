@@ -127,9 +127,9 @@ class HudModelsTabTests(unittest.TestCase):
         self.assertFalse(default_db.with_name(default_db.name + "-shm").exists())
 
     def test_api_models_error_path_returns_200(self) -> None:
-        bad_parent = self.root / "not-a-directory"
-        bad_parent.write_text("file", encoding="utf-8")
-        self.log_path = bad_parent / "models.jsonl"
+        # A directory as the log path is a real, portable read failure:
+        # PermissionError on Windows, IsADirectoryError on POSIX.
+        self.log_path.mkdir()
         _server, port = self.start_server()
 
         with urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5) as response:
@@ -138,7 +138,7 @@ class HudModelsTabTests(unittest.TestCase):
 
         self.assertEqual([], payload["groups"])
         self.assertEqual([], payload["rollup"])
-        self.assertIn("error", payload)
+        self.assertIn(str(self.log_path.name), payload["error"])
         self.assertIn("generated_at", payload)
 
     def test_frontend_sources_include_models_tab_and_api_fetch(self) -> None:

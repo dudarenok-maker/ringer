@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -292,9 +294,11 @@ class ModelValidationTests(unittest.TestCase):
             sandbox_args=(),
             token_regex=None,
         )
+        # A bare name resolved through PATH: the interpreter's own file name, with
+        # PATH pointed at its directory, so no POSIX `sh` has to exist on the host.
         bare = EngineConfig(
             name="shellworker",
-            bin="sh",
+            bin=Path(sys.executable).name,
             args_template=("{spec}",),
             full_access_args=(),
             sandbox_args=(),
@@ -302,7 +306,8 @@ class ModelValidationTests(unittest.TestCase):
         )
         config = self.config({"worker": absolute, "shellworker": bare})
         preflight_engine_bins(self.manifest(self.base_task(engine="worker")), config)
-        preflight_engine_bins(self.manifest(self.base_task(engine="shellworker")), config)
+        with unittest.mock.patch.dict(os.environ, {"PATH": str(Path(sys.executable).parent)}):
+            preflight_engine_bins(self.manifest(self.base_task(engine="shellworker")), config)
 
 
 if __name__ == "__main__":

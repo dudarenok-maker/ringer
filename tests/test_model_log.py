@@ -131,6 +131,34 @@ class ModelLogTests(unittest.TestCase):
             self.assertIn("model=openrouter/z-ai/glm-5.2", payload["notes"])
             self.assertIn("task_type=code-feature", payload["notes"])
             self.assertIn("retry=true", payload["notes"])
+            self.assertIn("raw_check_output_first_2000_chars:\nok", payload["notes"])
+
+    def test_eval_note_labels_a_timed_out_check_excerpt_as_its_tail(self) -> None:
+        # A timed-out check's excerpt holds its last output, so "first" would misstate it.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest = Manifest.from_obj(
+                {"run_name": "model-log-timeout", "workdir": str(root / "work"), "tasks": [self.task_obj()]}
+            )
+            runner = RingerRunner(manifest, config=self.config(root), identity="tester", dashboard_enabled=False)
+            runtime = runner.runtimes[0]
+            runner._log_attempt(
+                runtime,
+                runtime.task.spec,
+                False,
+                WorkerResult(returncode=0, timed_out=False, tokens=None),
+                VerifyResult(
+                    ok=False,
+                    check_returncode=1,
+                    check_timed_out=True,
+                    raw_output_excerpt="HUNG-HERE\n[ringer.py] check timed out after 60s\n",
+                ),
+                "TIMEOUT",
+                456,
+            )
+            payload = json.loads((root / "eval.jsonl").read_text(encoding="utf-8"))
+            self.assertIn("raw_check_output_last_2000_chars:\nHUNG-HERE", payload["notes"])
+            self.assertNotIn("first_2000_chars", payload["notes"])
 
     def test_postgres_params_exclude_local_model_log_keys(self) -> None:
         class FakeConn:

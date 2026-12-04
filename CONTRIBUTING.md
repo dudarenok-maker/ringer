@@ -37,5 +37,5 @@ We *want* people shipping alternative Ringside faces. The rules that make a UI P
 
 - A dated observation in `docs/MODEL-NOTES.md` from your own runs (what a model shines or chokes on, with the task shape).
 - A template kit in `templates/` for a swarm pattern that worked for you.
-- Turning the Windows CI job green (see #17's thread for the split plan).
+- Confirming the Windows CI job green: the suite is now expected to pass on native Windows, pending a green `windows-latest` run before the job is made required (see #17's thread).
 - A capability sheet in `registry/model-capabilities/` — sourced facts only: pricing, canonical access routes, provenance, supported reasoning-effort levels, tool-calling. No marketing tiers, no routing advice, no unsourced numbers.

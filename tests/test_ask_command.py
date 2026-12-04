@@ -231,6 +231,83 @@ class AskCommandTests(unittest.TestCase):
             self.assertIn("one-request", library["artifacts"])
             self.assertFalse((workdir / "packet.txt").exists())
 
+    def test_answer_check_runs_under_the_platform_shell(self) -> None:
+        # The check is executed by cmd.exe on Windows and /bin/sh elsewhere, so it
+        # must not lean on POSIX-only `test` / `{ ...; }`.
+        def run_check(cwd: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ringer.ASK_ANSWER_CHECK,
+                shell=True,
+                cwd=cwd,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            missing = run_check(root)
+            self.assertEqual(1, missing.returncode, missing.stdout)
+            self.assertIn("FAIL: answer.md was not created or is empty", missing.stdout)
+            (root / "answer.md").write_text("", encoding="utf-8")
+            empty = run_check(root)
+            self.assertEqual(1, empty.returncode, empty.stdout)
+            self.assertIn("FAIL: answer.md was not created or is empty", empty.stdout)
+            (root / "answer.md").write_text("Ship Wednesday.\n", encoding="utf-8")
+            present = run_check(root)
+            self.assertEqual(0, present.returncode, present.stdout)
+
+    def test_answer_check_survives_a_shell_metacharacter_in_the_interpreter_path(self) -> None:
+        # Observed in review: an interpreter under a whitespace-free `R&D` dir was
+        # left unquoted, and cmd.exe split the check at the `&`, so every ask FAILed.
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            link = root / "R&D"
+            try:
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(Path(sys.executable).parent), str(link))
+                else:
+                    os.symlink(Path(sys.executable).parent, link, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"cannot link the interpreter directory: {exc}")
+            try:
+                interpreter = str(link / Path(sys.executable).name)
+                if " " in interpreter:
+                    self.skipTest("temp path has whitespace; the bare-path case cannot occur")
+                check = ringer.build_ask_answer_check(interpreter)
+                workdir = root / "work"
+                workdir.mkdir()
+
+                def run_check() -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        check,
+                        shell=True,
+                        cwd=workdir,
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                    )
+
+                missing = run_check()
+                self.assertEqual(1, missing.returncode, missing.stdout)
+                self.assertIn("FAIL: answer.md was not created or is empty", missing.stdout)
+                (workdir / "answer.md").write_text("Ship Wednesday.\n", encoding="utf-8")
+                present = run_check()
+                self.assertEqual(0, present.returncode, present.stdout)
+            finally:
+                # Remove only the link itself, never what it points at.
+                if os.name == "nt":
+                    import stat
+
+                    if os.lstat(link).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        os.rmdir(link)
+                else:
+                    os.unlink(link)
+
     def test_ask_leaves_no_hud_listening(self) -> None:
         # Occupy hud_port with a bare listener so a regressed spawn cannot bind
         # (and so leaves nothing behind); hud.log is opened only on the spawn path.

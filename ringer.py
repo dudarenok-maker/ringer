@@ -10004,6 +10004,39 @@ def run_models_command(config: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def fit_check_excerpt(prefix: str, body: str, keep_tail: bool, limit: int) -> str:
+    """The verifier's own line (if any), then the head of the check output, or its tail when keep_tail."""
+    head = ""
+    if prefix:
+        if not body.strip():
+            return prefix[:limit]
+        head = prefix + "\n"
+    budget = max(limit - len(head), 0)
+    part = body[max(len(body) - budget, 0):] if keep_tail else body[:budget]
+    return (head + part)[:limit]
+
+
+def shorten_check_excerpt(verify: VerifyResult, limit: int) -> str:
+    """The excerpt cut to limit chars the same way it was built, so a timed-out check keeps its tail."""
+    excerpt = verify.raw_output_excerpt
+    if not verify.check_timed_out:
+        return excerpt[:limit]
+    prefix, body = "", excerpt
+    if verify.missing_files:
+        prefix, _, body = excerpt.partition("\n")
+    return fit_check_excerpt(prefix, body, True, limit)
+
+
+def check_excerpt_lines(verify: VerifyResult, count: int) -> list[str]:
+    """Up to count lines of the excerpt: its first lines, or for a timed-out check the missing-files line and its last."""
+    lines = verify.raw_output_excerpt.strip().splitlines()
+    if not verify.check_timed_out:
+        return lines[:count]
+    kept = lines[:1] if verify.missing_files else []
+    rest = lines[len(kept):]
+    return kept + rest[max(len(rest) - (count - len(kept)), 0):]
+
+
 class Verifier:
     async def verify(self, task: TaskSpec, taskdir: Path) -> VerifyResult:
         check_returncode, check_timed_out, output = await self._run_check(task.check, taskdir)
@@ -10011,9 +10044,9 @@ class Verifier:
             rel for rel in task.expect_files if not self._is_nonempty_file(self._expect_file_path(taskdir, rel))
         )
         ok = not missing_files and not check_timed_out and check_returncode == 0
+        missing_message = ""
         if missing_files:
             missing_message = f"[ringer] missing expected files: {', '.join(missing_files)}"
-            output = f"{missing_message}\n{output}" if output.strip() else missing_message
         elif not check_timed_out and check_returncode != 0 and not output.strip():
             # A silent failing check wastes the retry (no failure context to
             # inject) and blinds the eval row. Say so, in both places.
@@ -10026,7 +10059,8 @@ class Verifier:
             ok=ok,
             check_returncode=check_returncode,
             check_timed_out=check_timed_out,
-            raw_output_excerpt=output[:2000],
+            # A timed-out check's last lines show where it hung, and end with the timeout line.
+            raw_output_excerpt=fit_check_excerpt(missing_message, output, check_timed_out, 2000),
             missing_files=missing_files,
         )
 
@@ -10053,18 +10087,39 @@ class Verifier:
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
+        # Read incrementally, as the worker path does: cancelling communicate()
+        # at the deadline would discard what the check printed before it. The
+        # head buffer keeps a long finished check's first error past the 1 MB
+        # cap (8000 bytes covers the 2000-char excerpt in any UTF-8).
+        capture = RollingBytes(max_bytes=1_000_000, head_bytes=8000)
+        reader = asyncio.create_task(read_stream_into(proc.stdout, capture))
         timed_out = False
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=CHECK_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            timed_out = True
-            terminate_process_group(proc)
-            try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-            except asyncio.TimeoutError:
-                kill_process_group(proc)
-                stdout, _ = await proc.communicate()
-        output = stdout.decode("utf-8", errors="replace") if stdout else ""
+            if not await wait_for_exit_and_eof(proc, reader, CHECK_TIMEOUT_S):
+                timed_out = True
+                await terminate_process_group(proc)
+                if not await wait_for_exit_and_eof(proc, reader, 5):
+                    await kill_process_group(proc)
+                    # Bounded: a surviving descendant holding the pipe must not hang the run.
+                    await wait_for_exit_and_eof(proc, reader, 5)
+        except asyncio.CancelledError:
+            # Ctrl+C: kill_all_workers reaches only workers, and the check runs
+            # in its own session, so nothing else stops it.
+            if proc.returncode is None:
+                await terminate_process_group(proc)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                if proc.returncode is None:
+                    await kill_process_group(proc)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+            raise
+        finally:
+            if not reader.done():
+                reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+        output = capture.text()
         if timed_out:
             output += f"\n[ringer.py] check timed out after {CHECK_TIMEOUT_S}s\n"
         return proc.returncode, timed_out, output
@@ -10154,14 +10209,11 @@ class RingerRunner:
 
     async def kill_all_workers(self) -> None:
         procs = list(self.active_processes.values())
-        for proc in procs:
-            if proc.returncode is None:
-                terminate_process_group(proc)
+        # Concurrently: on Windows each kill is a taskkill run of about a second.
+        await asyncio.gather(*(terminate_process_group(proc) for proc in procs if proc.returncode is None))
         if procs:
             await asyncio.sleep(1)
-        for proc in procs:
-            if proc.returncode is None:
-                kill_process_group(proc)
+        await asyncio.gather(*(kill_process_group(proc) for proc in procs if proc.returncode is None))
 
     async def _run_task(self, runtime: TaskRuntime) -> None:
         async with self.semaphore:
@@ -10290,8 +10342,8 @@ class RingerRunner:
                 # paste-safe from anywhere.
                 if (taskdir / ".git").is_file():
                     remove_cmd = (
-                        f"git -C {shlex.quote(str(self.manifest.repo))} "
-                        f"worktree remove --force {shlex.quote(str(taskdir))}"
+                        f"git -C {quote_shell_arg(str(self.manifest.repo))} "
+                        f"worktree remove --force {quote_shell_arg(str(taskdir))}"
                     )
                     return False, (
                         f"worktree taskdir already exists (left by a previous "
@@ -10475,12 +10527,14 @@ class RingerRunner:
             )
             for part in cmd
         ]
+        # The command line is a machine-parsed record (scripts/backfill_model_from_logs.py
+        # reads it with POSIX shlex.split), so it is POSIX-quoted on every platform.
         append_text(
             log_path,
             "\n"
             f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
             f"[ringer.py] engine: {runtime.task.engine}\n"
-            f"[ringer.py] command: {shell_command_for_display(display_cmd)} < /dev/null\n",
+            f"[ringer.py] command: {' '.join(shlex.quote(part) for part in display_cmd)} < /dev/null\n",
         )
         capture = RollingBytes(max_bytes=1_000_000)
         try:
@@ -10511,19 +10565,22 @@ class RingerRunner:
                 await asyncio.wait_for(proc.wait(), timeout=runtime.task.timeout_s)
             except asyncio.TimeoutError:
                 timed_out = True
-                terminate_process_group(proc)
+                await terminate_process_group(proc)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=5)
                 except asyncio.TimeoutError:
-                    kill_process_group(proc)
-                    await proc.wait()
+                    await kill_process_group(proc)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=5)
             try:
                 await asyncio.wait_for(reader, timeout=5)
             except asyncio.TimeoutError:
                 reader.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reader
-            self.active_processes.pop(proc.pid, None)
+            # A worker that outlived both kills stays tracked, so kill_all_workers can still reach it.
+            if proc.returncode is not None:
+                self.active_processes.pop(proc.pid, None)
         output_tail = capture.text()
         tokens = parse_token_count(output_tail, engine.token_regex)
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)
@@ -10598,7 +10655,8 @@ class RingerRunner:
             notes_parts.append(f"worker_error={worker.error}")
         if verify.missing_files:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
-        notes_parts.append("raw_check_output_first_2000_chars:")
+        # A timed-out check's excerpt keeps the tail of its output, not the head.
+        notes_parts.append(f"raw_check_output_{'last' if verify.check_timed_out else 'first'}_2000_chars:")
         notes_parts.append(verify.raw_output_excerpt)
         with contextlib.suppress(Exception):
             self._write_steering_observation(
@@ -10680,7 +10738,7 @@ class RingerRunner:
                 "verdict": verdict,
                 "duration_ms": duration_ms,
                 "worker_tokens": worker.tokens,
-                "check_excerpt": verify.raw_output_excerpt[:500],
+                "check_excerpt": shorten_check_excerpt(verify, 500),
             }
             path = (
                 steering_dir
@@ -10727,18 +10785,56 @@ class RingerRunner:
 
 
 class RollingBytes:
-    def __init__(self, max_bytes: int) -> None:
+    def __init__(self, max_bytes: int, head_bytes: int = 0) -> None:
         self.max_bytes = max_bytes
+        self.head_bytes = head_bytes
+        self.head = bytearray()
+        self.dropped = 0
         self.data = bytearray()
 
     def extend(self, chunk: bytes) -> None:
+        if len(self.head) < self.head_bytes:
+            self.head.extend(chunk[: self.head_bytes - len(self.head)])
         self.data.extend(chunk)
         overflow = len(self.data) - self.max_bytes
         if overflow > 0:
             del self.data[:overflow]
+            self.dropped += overflow
 
     def text(self) -> str:
-        return bytes(self.data).decode("utf-8", errors="replace")
+        if not self.dropped or not self.head:
+            return bytes(self.data).decode("utf-8", errors="replace")
+        if self.dropped <= len(self.head):
+            # The head reaches the tail: nothing was lost.
+            return (bytes(self.head[: self.dropped]) + bytes(self.data)).decode("utf-8", errors="replace")
+        omitted = self.dropped - len(self.head)
+        head = bytes(self.head).decode("utf-8", errors="replace")
+        tail = bytes(self.data).decode("utf-8", errors="replace")
+        return f"{head}\n[ringer.py] {omitted} bytes of output omitted\n{tail}"
+
+
+async def read_stream_into(stream: asyncio.StreamReader | None, capture: RollingBytes) -> None:
+    if stream is None:
+        return
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            return
+        capture.extend(chunk)
+
+
+async def wait_for_exit_and_eof(
+    proc: asyncio.subprocess.Process,
+    reader: "asyncio.Task[None]",
+    timeout: float,
+) -> bool:
+    """True when proc exited and reader hit EOF within timeout; the reader keeps running."""
+    waiter = asyncio.ensure_future(proc.wait())
+    try:
+        _, pending = await asyncio.wait({waiter, reader}, timeout=timeout)
+    finally:
+        waiter.cancel()
+    return not pending
 
 
 class AsyncFileCloser:
@@ -11329,8 +11425,7 @@ async def run_baseline(manifest: Manifest, *, config: AppConfig) -> int:
                 )
                 if not verify.ok:
                     failures += 1
-                    excerpt = verify.raw_output_excerpt.strip()
-                    for line in excerpt.splitlines()[:6]:
+                    for line in check_excerpt_lines(verify, 6):
                         print(f"    {line}")
             finally:
                 if worktrees:
@@ -11361,7 +11456,7 @@ async def run_baseline(manifest: Manifest, *, config: AppConfig) -> int:
     if leaked_worktrees:
         print(
             f"WARNING: {len(leaked_worktrees)} baseline worktree(s) could not be removed; "
-            f"clean up with `git -C {shlex.quote(str(manifest.repo))} worktree prune` after "
+            f"clean up with `git -C {quote_shell_arg(str(manifest.repo))} worktree prune` after "
             "removing the directories above."
         )
     print(
@@ -11379,7 +11474,42 @@ def append_text(path: Path, text: str) -> None:
         fh.write(text)
 
 
-def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+async def kill_windows_process_tree(proc: asyncio.subprocess.Process) -> bool:
+    """Kill proc and every descendant on Windows; False when taskkill could not.
+
+    There are no process groups on Windows, and proc.terminate() kills only the
+    direct child (cmd.exe for a check), leaving the real process holding the
+    output pipe. taskkill /T walks the tree, so it must run while proc is alive.
+    taskkill is awaited, not run blocking: it takes about a second per call.
+    """
+    if proc.returncode is not None:
+        return False
+    taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            str(taskkill),
+            "/T",
+            "/F",
+            "/PID",
+            str(proc.pid),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    try:
+        return await asyncio.wait_for(killer.wait(), timeout=10) == 0
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            killer.kill()
+        await killer.wait()
+        return False
+
+
+async def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+    if os.name == "nt" and await kill_windows_process_tree(proc):
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -11391,7 +11521,9 @@ def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
-def kill_process_group(proc: asyncio.subprocess.Process) -> None:
+async def kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if os.name == "nt" and await kill_windows_process_tree(proc):
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -11403,8 +11535,50 @@ def kill_process_group(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+_NT_SAFE_SHELL_ARG = re.compile(r"[A-Za-z0-9_\-.:/\\=+]+")
+
+
+def quote_shell_arg(arg: str) -> str:
+    """Quote one argument for the platform's shell (cmd.exe or PowerShell on Windows).
+
+    shlex.quote is POSIX-only: on Windows it wraps backslash paths in single
+    quotes, which cmd.exe does not treat as quoting. subprocess.list2cmdline
+    quotes only on whitespace, so on Windows any argument with a character
+    outside a conservative safe set is wrapped in double quotes, using
+    list2cmdline's backslash and embedded-quote rules. Inside double quotes
+    cmd.exe treats & | < > ( ) literally and PowerShell treats ; , ( ) &
+    literally. Limitation: no single form is safe for both shells when the
+    argument contains $ or a backtick (PowerShell expands them) or % (cmd.exe
+    expands it), and PowerShell re-encodes an embedded " or a trailing
+    backslash, so such arguments are quoted but may still be rewritten.
+    An embedded " is also not paste-safe in cmd.exe, which ignores the
+    backslash before it and so ends the quoting there: a later & | < > runs
+    as a shell operator ('a"b&echo X' gives "a\\"b&echo X", which runs echo X).
+    Escaping those with ^ would fix cmd.exe but break PowerShell, which keeps
+    the ^, so it is not done. PowerShell also cannot run a quoted program
+    path as the first token: it needs a leading "& " (& "C:\\Program Files\\x.exe" ...).
+    """
+    if os.name == "nt":
+        if _NT_SAFE_SHELL_ARG.fullmatch(arg):
+            return arg
+        quoted = ['"']
+        backslashes = 0
+        for char in arg:
+            if char == "\\":
+                backslashes += 1
+                continue
+            if char == '"':
+                quoted.append("\\" * (backslashes * 2) + '\\"')
+            else:
+                quoted.append("\\" * backslashes + char)
+            backslashes = 0
+        quoted.append("\\" * (backslashes * 2) + '"')
+        return "".join(quoted)
+    return shlex.quote(arg)
+
+
 def shell_command_for_display(parts: Iterable[str]) -> str:
-    return " ".join(shlex.quote(part) for part in parts)
+    return " ".join(quote_shell_arg(part) for part in parts)
 
 
 def dry_run(
@@ -11469,7 +11643,8 @@ def dry_run(
         elif task.full_access and not config.allow_full_access:
             print("    command: ERROR full_access requires allow_full_access=true in config")
         else:
-            print(f"    command: {shell_command_for_display(cmd)} < /dev/null")
+            null_device = "NUL" if os.name == "nt" else "/dev/null"
+            print(f"    command: {shell_command_for_display(cmd)} < {null_device}")
 
 
 def print_lint_findings(findings: list[str]) -> None:
@@ -11598,10 +11773,7 @@ def one_request_manifest(
             TaskSpec(
                 key="answer",
                 spec=packet.text,
-                check=(
-                    "test -s answer.md || "
-                    "{ echo 'FAIL: answer.md was not created or is empty'; exit 1; }"
-                ),
+                check=ASK_ANSWER_CHECK,
                 engine=engine,
                 expect_files=("answer.md",),
                 timeout_s=timeout_s,
@@ -11617,6 +11789,22 @@ def one_request_manifest(
             ),
         ),
     )
+
+
+# Checks run through the platform shell (cmd.exe on Windows), where `test` and
+# `{ ...; }` do not exist, so the one-request check is an interpreter one-liner.
+def build_ask_answer_check(interpreter: str) -> str:
+    return (
+        f"{quote_shell_arg(interpreter)} -c "
+        + quote_shell_arg(
+            "import os,sys;"
+            "os.path.isfile('answer.md') and os.path.getsize('answer.md')>0 or "
+            "(print('FAIL: answer.md was not created or is empty'),sys.exit(1))"
+        )
+    )
+
+
+ASK_ANSWER_CHECK = build_ask_answer_check(sys.executable)
 
 
 def print_packet_report(packet: ContextPacket, workdir: Path) -> None:
