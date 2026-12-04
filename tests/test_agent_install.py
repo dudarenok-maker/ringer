@@ -235,12 +235,16 @@ class HookCommandShapeTests(unittest.TestCase):
     def find_bash(self) -> str:
         import shutil
 
-        bash = shutil.which("bash")
-        if bash is None:
-            # Claude Code's own Git Bash, when it is not on PATH.
-            git = shutil.which("git")
-            candidate = Path(git).parents[1] / "bin" / "bash.exe" if git else None
-            bash = str(candidate) if candidate and candidate.exists() else None
+        # Claude Code's own Git Bash first: a bash on PATH is often WSL's
+        # C:\Windows\System32\bash.exe, which cannot run a "C:/..." interpreter.
+        candidates = [os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")]
+        git = shutil.which("git")
+        if git:
+            candidates += [str(parent / "bin" / "bash.exe") for parent in Path(git).parents[:3]]
+        path_bash = shutil.which("bash")
+        if path_bash and Path(path_bash).parent.name.lower() != "system32":
+            candidates.append(path_bash)
+        bash = next((c for c in candidates if c and Path(c).is_file()), None)
         if bash is None:
             self.skipTest("no bash on PATH")
         return bash
