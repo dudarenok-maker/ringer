@@ -423,6 +423,58 @@ class RingerCliTests(unittest.TestCase):
         self.assertEqual(state["state"], "finished")
         self.assertEqual(state["tasks"][0]["status"], "fail")
 
+    def test_cancelled_worker_gets_sigterm_before_sigkill(self) -> None:
+        # Cancel path: _run_worker's finally runs first, then kill_all_workers (as
+        # RingerRunner.run does). Without a Windows job the finally must not kill,
+        # or the worker is SIGKILLed before kill_all_workers' graceful terminate.
+        path = self.write_manifest(
+            "cancel-order",
+            self.manifest(
+                "cancel-order",
+                {"key": "k", "engine": "spec_shell", "spec": "import time;time.sleep(60)", "timeout_s": 60, "check": CHECK_PASS},
+            ),
+        )
+        runner = ringer.RingerRunner(
+            ringer.Manifest.from_path(path), ringer.AppConfig.load(self.config_path), "test-runner", dashboard_enabled=False
+        )
+        runtime = runner.runtimes[0]
+        calls: list[str] = []
+
+        async def record_terminate(proc: object) -> None:
+            calls.append("terminate")
+
+        async def record_kill(proc: object) -> None:
+            calls.append("kill")
+
+        async def scenario() -> None:
+            ok, err = await runner._prepare_taskdir(runtime)
+            self.assertTrue(ok, err)
+            with (
+                unittest.mock.patch.object(ringer, "attach_windows_job", lambda proc: None),
+                unittest.mock.patch.object(ringer, "terminate_process_group", record_terminate),
+                unittest.mock.patch.object(ringer, "kill_process_group", record_kill),
+            ):
+                task = asyncio.create_task(runner._run_worker(runtime, runtime.task.spec, 1))
+                while runtime.worker_pid is None:
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.3)
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                await runner.kill_all_workers()
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            runner.logger.close()
+            # The recorders replaced the real kills, so the worker is still alive.
+            pid = runtime.worker_pid
+            if pid and ringer.pid_is_alive(pid):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)
+        self.assertTrue(calls, "no kill was recorded")
+        self.assertEqual(calls[0], "terminate", calls)
+
     def test_custom_shell_engine_substitutes_spec_placeholder(self) -> None:
         manifest = self.write_manifest(
             "custom-shell",
