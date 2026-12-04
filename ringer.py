@@ -12156,8 +12156,9 @@ def ringer_hook_command(action: str) -> str:
     if os.name == "nt":
         # python3 is missing or the Microsoft Store stub on Windows, so use the
         # interpreter running this install. Claude Code runs hook commands
-        # through Git Bash there: forward-slash paths in double quotes work in
-        # bash and in cmd.exe alike, and survive spaces in either path.
+        # through Git Bash there (the only shell this command targets; cmd.exe
+        # would read the escaping below literally): forward-slash paths in
+        # double quotes survive spaces in either path.
         # Inside bash double quotes, $ and ` still expand (and \ escapes), so
         # backslash-escape them; Windows paths cannot contain a double quote.
         def bash_dq(path: str) -> str:
