@@ -14,6 +14,7 @@ import shlex
 import signal
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 
@@ -6477,7 +6478,13 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     def server_bind(self) -> None:
         if sys.platform == "win32":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # Not HTTPServer.server_bind: it calls socket.getfqdn() on the address,
+        # a reverse DNS lookup that blocks for tens of seconds on a macOS host
+        # with a slow or offline resolver. These servers only ever bind loopback.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 
 class PersistentHudServer:

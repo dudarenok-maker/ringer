@@ -25,6 +25,20 @@ HOOK = ROOT / "hooks" / "ringer_nudge.py"
 HAS_START_TIME = ringer_pid.process_start_time(os.getpid()) is not None
 
 
+def earlier_start(start: float) -> float:
+    """The start a dead run would have recorded before its pid was reused.
+
+    On Linux the probe counts from boot, so `start - 3600` is negative on a
+    host up for less than an hour (a fresh CI runner), and coerce_start_time()
+    rightly reads a negative start as "not recorded": the check then degrades
+    to pid-only and a reused pid reads alive. Stay inside the valid range.
+    """
+    gap = min(3600.0, start / 2)
+    if gap <= ringer_pid.START_TIME_TOLERANCE_S:
+        raise unittest.SkipTest("process started too soon after boot to fake an earlier one")
+    return start - gap
+
+
 class StartTimeProbeTests(unittest.TestCase):
     def test_own_start_time_is_stable_across_calls(self) -> None:
         first = ringer_pid.process_start_time(os.getpid())
@@ -54,7 +68,7 @@ class StartTimeProbeTests(unittest.TestCase):
         # The reuse case: the pid is live, but it is a different process than
         # the one that was recorded.
         start = ringer_pid.process_start_time(os.getpid())
-        self.assertFalse(ringer_pid.pid_is_alive(os.getpid(), start - 3600.0))
+        self.assertFalse(ringer_pid.pid_is_alive(os.getpid(), earlier_start(start)))
         self.assertFalse(ringer_pid.pid_is_alive(os.getpid(), start + 3600.0))
 
     @unittest.skipUnless(HAS_START_TIME, "no start-time source on this platform")
@@ -78,6 +92,36 @@ class StartTimeProbeTests(unittest.TestCase):
                 unittest.mock.patch.object(ringer_pid, "_pid_exists", return_value=True):
             self.assertIsNone(ringer_pid.process_start_time(os.getpid()))
             self.assertTrue(ringer_pid.pid_is_alive(os.getpid(), 1.0))
+
+
+class StartTimeComparisonTests(unittest.TestCase):
+    """The comparison on synthetic values, so it runs on every platform. 120 s
+    is a Linux start time on a host booted two minutes ago (a fresh CI runner)."""
+
+    FRESH_HOST_START = 120.0
+
+    def alive(self, recorded: float) -> bool:
+        with unittest.mock.patch.object(ringer_pid, "_pid_exists", return_value=True), \
+                unittest.mock.patch.object(ringer_pid, "process_boot_id", return_value=None), \
+                unittest.mock.patch.object(
+                    ringer_pid, "process_start_time", return_value=self.FRESH_HOST_START):
+            return ringer_pid.pid_is_alive(4242, recorded)
+
+    def test_earlier_start_stays_a_usable_recorded_value_on_a_fresh_host(self) -> None:
+        recorded = earlier_start(self.FRESH_HOST_START)
+        self.assertIsNotNone(ringer_pid.coerce_start_time(recorded))
+        self.assertGreater(self.FRESH_HOST_START - recorded, ringer_pid.START_TIME_TOLERANCE_S)
+
+    def test_an_earlier_recorded_start_reads_dead_on_a_fresh_host(self) -> None:
+        self.assertFalse(self.alive(earlier_start(self.FRESH_HOST_START)))
+
+    def test_a_later_recorded_start_reads_dead(self) -> None:
+        self.assertFalse(self.alive(self.FRESH_HOST_START + 3600.0))
+
+    def test_a_start_within_tolerance_reads_alive(self) -> None:
+        self.assertTrue(self.alive(self.FRESH_HOST_START + 0.5))
+        self.assertTrue(self.alive(self.FRESH_HOST_START - 0.5))
+
 
 def spawn_sleeper(test: unittest.TestCase) -> subprocess.Popen:
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -343,7 +387,7 @@ class ActiveRunsStartTimeTests(unittest.TestCase):
     @unittest.skipUnless(HAS_START_TIME, "no start-time source on this platform")
     def test_reused_pid_entry_is_pruned_on_read(self) -> None:
         start = ringer_pid.process_start_time(os.getpid())
-        self.write({"stale": {"pid": os.getpid(), "pid_start": start - 3600.0, "workdir": "/w"}})
+        self.write({"stale": {"pid": os.getpid(), "pid_start": earlier_start(start), "workdir": "/w"}})
         self.assertEqual({}, ringer.read_active_runs())
 
     @unittest.skipUnless(HAS_START_TIME, "no start-time source on this platform")
@@ -419,7 +463,7 @@ class NudgeHookStartTimeTests(unittest.TestCase):
         start = ringer_pid.process_start_time(os.getpid())
         path = self.home / "active-runs.json"
         path.write_text(json.dumps({
-            "stale": {"pid": os.getpid(), "pid_start": start - 3600.0, "workdir": "/s"},
+            "stale": {"pid": os.getpid(), "pid_start": earlier_start(start), "workdir": "/s"},
             "live": {"pid": os.getpid(), "pid_start": start, "workdir": "/l"},
             "legacy": {"pid": os.getpid(), "workdir": "/g"},
         }), encoding="utf-8")
