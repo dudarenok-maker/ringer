@@ -321,7 +321,7 @@ source = "fixture"
 
     def test_existing_database_migrates_reasoning_effort_without_data_loss(self) -> None:
         db_path = self.root / "ringer.db"
-        with sqlite3.connect(db_path) as conn:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
             conn.executescript(
                 """
                 PRAGMA user_version = 1;

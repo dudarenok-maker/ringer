@@ -209,7 +209,7 @@ The filename uses the UTC date. Each row contains:
 | `verdict` | string | `PASS`, `FAIL`, `TIMEOUT`, or `ERROR` |
 | `duration_ms` | integer | Attempt duration in milliseconds |
 | `worker_tokens` | integer or null | Tokens reported for this attempt |
-| `check_excerpt` | string | First 500 characters of raw check output |
+| `check_excerpt` | string | First 500 characters of the check excerpt; for a timed-out check, the missing-files line (if any), then the last characters of its output, ending with the timeout line |
 
 Observation rows are evidence inputs only. Writing one never changes a profile.
 

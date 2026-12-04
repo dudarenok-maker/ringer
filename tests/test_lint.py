@@ -187,16 +187,18 @@ class LintManifestTests(unittest.TestCase):
         )
 
     def test_w6_write_collision(self) -> None:
+        # Only absolute paths are checked, and "/tmp/..." is not absolute on Windows.
+        shared = str(Path(tempfile.gettempdir()) / "shared-deliverable.txt")
         manifest = self.manifest(
             [
-                self.task("one", expect_files=["/tmp/shared-deliverable.txt"]),
-                self.task("two", expect_files=["/tmp/shared-deliverable.txt"]),
+                self.task("one", expect_files=[shared]),
+                self.task("two", expect_files=[shared]),
             ],
             worktrees=False,
         )
         self.assertHasFinding(
             lint_manifest(manifest),
-            "manifest: write collision on /tmp/shared-deliverable.txt: listed by one, two.",
+            f"manifest: write collision on {shared}: listed by one, two.",
         )
 
     def test_w6_relative_paths_do_not_collide(self) -> None:
@@ -229,7 +231,8 @@ class LintManifestTests(unittest.TestCase):
                 task = TaskSpec(
                     key="one",
                     spec=LONG_SPEC,
-                    check="true",
+                    # `true` is not a cmd.exe command; a passing check for both shells.
+                    check=f'"{sys.executable}" -c "pass"',
                     expect_files=("~/report.md",),
                 )
                 result = asyncio.run(Verifier().verify(task, taskdir))

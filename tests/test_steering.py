@@ -114,6 +114,16 @@ audience: worker
 """
 
 
+def py_check(code: str) -> str:
+    """A check command that means the same under cmd.exe and /bin/sh.
+
+    Ringer runs checks through the platform shell, so POSIX-only idioms do not
+    survive Windows. `code` must not contain double quotes, `$`, backticks, `%`
+    or backslashes - single-quote string literals inside it.
+    """
+    return f'"{sys.executable}" -c "{code}"'
+
+
 def toml_string(value: object) -> str:
     return json.dumps(str(value))
 
@@ -475,6 +485,43 @@ class SteeringObservationTests(unittest.TestCase):
             self.assertTrue(row["retry"])
             self.assertEqual(500, len(row["check_excerpt"]))
 
+    def test_observation_excerpt_of_a_timed_out_check_keeps_where_it_hung(self) -> None:
+        # A timed-out check's excerpt holds the tail of its output; the row's
+        # 500 chars must be that tail, not the start of the 2000-char window.
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            steering_dir = root / "steering"
+            manifest = Manifest.from_obj(
+                {
+                    "run_name": "observation-timeout",
+                    "workdir": str(root / "work"),
+                    "tasks": [{"key": "task-a", "engine": "mock", "spec": "Do the work", "check": "true"}],
+                }
+            )
+            runner = RingerRunner(manifest, make_config(root, steering_dir), "test", dashboard_enabled=False)
+            runtime = runner.runtimes[0]
+            runtime.attempts = 1
+            runner._write_steering_observation(
+                runtime,
+                resolved_model="openrouter/z-ai/glm-5.2",
+                retrying=False,
+                worker=WorkerResult(returncode=0, timed_out=False, tokens=None),
+                verify=VerifyResult(
+                    ok=False,
+                    check_returncode=1,
+                    check_timed_out=True,
+                    raw_output_excerpt="x" * 1900 + "\nHUNG-HERE\n[ringer.py] check timed out after 60s\n",
+                ),
+                verdict="TIMEOUT",
+                duration_ms=123,
+            )
+
+            date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            path = steering_dir / "observations" / "ringer" / f"{date}.jsonl"
+            row = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(500, len(row["check_excerpt"]))
+            self.assertTrue(row["check_excerpt"].endswith("HUNG-HERE\n[ringer.py] check timed out after 60s\n"))
+
     def test_observation_write_failure_is_logged_and_does_not_raise(self) -> None:
         with tempfile.TemporaryDirectory() as temp_root:
             root = Path(temp_root)
@@ -736,7 +783,11 @@ class SteeringMockEngineFunctionalTests(unittest.TestCase):
                                 "engine": "mock",
                                 "task_type": "code-feature",
                                 "spec": "MOCK_FILE: result.txt\nsteered run\nMOCK_END",
-                                "check": "test \"$(cat result.txt)\" = \"steered run\"",
+                                "check": py_check(
+                                    "import pathlib,sys;"
+                                    "sys.exit(0 if pathlib.Path('result.txt').read_text()"
+                                    ".rstrip(chr(10))=='steered run' else 1)"
+                                ),
                                 "expect_files": ["result.txt"],
                             }
                         ],

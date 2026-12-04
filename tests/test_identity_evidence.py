@@ -164,7 +164,7 @@ access = "OpenRouter API"
 
     def test_schema_v3_migration_preserves_v2_attempt(self) -> None:
         db = self.root / "ringer.db"
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn:
             conn.executescript(
                 """
                 PRAGMA user_version = 2;
