@@ -462,6 +462,13 @@ class RingerCliTests(unittest.TestCase):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
                 await runner.kill_all_workers()
+            # The recorders replaced the real kills, so reap the worker while the
+            # loop is still open; reaping after asyncio.run leaks its transport.
+            proc = runner.active_processes.get(runtime.worker_pid)
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
 
         try:
             asyncio.run(scenario())
