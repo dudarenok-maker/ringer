@@ -294,6 +294,66 @@ class WindowsJobProcessTests(unittest.IsolatedAsyncioTestCase):
                 if hud and pid_alive(hud):
                     force_kill(hud)
 
+    async def test_hud_starts_inside_a_job_that_forbids_breakaway(self) -> None:
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            go, pidfile = tmpdir / "go", tmpdir / "hud.pid"
+            fake_hud = tmpdir / "fake_hud.py"
+            fake_hud.write_text(
+                "import os, time\n"
+                "open(os.environ['HUD_PID_FILE'], 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            parent = tmpdir / "parent.py"
+            parent.write_text(
+                "import importlib.util, os, sys, time, types\n"
+                "from pathlib import Path\n"
+                f"spec = importlib.util.spec_from_file_location('r', {str(ROOT / 'ringer.py')!r})\n"
+                "r = importlib.util.module_from_spec(spec); sys.modules['r'] = r; spec.loader.exec_module(r)\n"
+                f"go = Path({str(go)!r})\n"
+                "while not go.exists(): time.sleep(0.05)\n"
+                f"r.__file__ = {str(fake_hud)!r}\n"
+                f"r.ensure_hud_running(types.SimpleNamespace(hud_port={port}, state_dir=Path({str(tmpdir)!r})), open_browser=False)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            env = {k: v for k, v in os.environ.items() if k != "RINGER_NO_HUD"}
+            env["HUD_PID_FILE"] = str(pidfile)
+            ringer.prepare_windows_job()
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(parent),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+            hud = 0
+            try:
+                # An outer job that forbids breakaway: CREATE_BREAKAWAY_FROM_JOB is refused,
+                # so ensure_hud_running must retry without the flag.
+                with unittest.mock.patch.object(ringer, "_JOB_OBJECT_LIMIT_BREAKAWAY_OK", 0):
+                    ringer.attach_windows_job(proc)
+                go.write_text("go")
+                self.assertTrue(
+                    await wait_until(lambda: pidfile.exists() and pidfile.read_text().strip() != "", 20),
+                    "the HUD never started inside a job that forbids breakaway",
+                )
+                hud = int(pidfile.read_text())
+            finally:
+                ringer.release_windows_job(proc)
+                if hud and pid_alive(hud):
+                    force_kill(hud)
+                # Both hold files in tmpdir (hud.log); let them go before it is removed.
+                await asyncio.wait_for(proc.wait(), timeout=10)
+                if hud:
+                    await wait_until(lambda: not pid_alive(hud), 10)
+
     async def test_failed_assignment_fails_open_to_taskkill(self) -> None:
         k32 = ringer._windows_kernel32()
         real_taskkill = ringer.kill_windows_process_tree
