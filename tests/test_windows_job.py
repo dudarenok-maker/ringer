@@ -108,8 +108,21 @@ class JobHelperTests(unittest.TestCase):
             asyncio.run(ringer.kill_process_group(proc))
         taskkill.assert_not_called()
 
+    def test_live_root_runs_taskkill_then_the_job(self) -> None:
+        proc = FakeProc()
+        proc.returncode = None
+        k32 = FakeKernel32()
+        proc._ringer_job = ringer.WindowsJob(5, k32)
+        taskkill = unittest.mock.AsyncMock(return_value=True)
+        with unittest.mock.patch.object(ringer.os, "name", "nt"), \
+                unittest.mock.patch.object(ringer, "kill_windows_process_tree", taskkill):
+            asyncio.run(ringer.terminate_process_group(proc))
+        taskkill.assert_awaited_once()
+        self.assertEqual([5], k32.terminated)
+
     def test_failed_job_terminate_falls_back_to_taskkill(self) -> None:
         proc = FakeProc()
+        proc.returncode = None
         proc._ringer_job = ringer.WindowsJob(5, FakeKernel32(terminate_ok=False))
         taskkill = unittest.mock.AsyncMock(return_value=True)
         with unittest.mock.patch.object(ringer.os, "name", "nt"), \
@@ -121,7 +134,9 @@ class JobHelperTests(unittest.TestCase):
         taskkill = unittest.mock.AsyncMock(return_value=True)
         with unittest.mock.patch.object(ringer.os, "name", "nt"), \
                 unittest.mock.patch.object(ringer, "kill_windows_process_tree", taskkill):
-            asyncio.run(ringer.kill_process_group(FakeProc()))
+            proc = FakeProc()
+            proc.returncode = None
+            asyncio.run(ringer.kill_process_group(proc))
         taskkill.assert_awaited_once()
 
     def test_attach_is_a_noop_off_windows(self) -> None:
@@ -176,6 +191,39 @@ class WindowsJobProcessTests(unittest.IsolatedAsyncioTestCase):
                 ringer.release_windows_job(proc)
                 if grandchild and pid_alive(grandchild):
                     force_kill(grandchild)
+
+    async def test_kill_reaches_a_child_that_escaped_the_job(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "child.pid"
+            child_code = (
+                "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+            )
+            ringer.prepare_windows_job()
+            proc = await asyncio.create_subprocess_shell(
+                f'"{sys.executable}" -c "{child_code}" "{pidfile}"',
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            child = 0
+            try:
+                # The child exists before the job does, so it is not in the job.
+                self.assertTrue(
+                    await wait_until(lambda: pidfile.exists() and pidfile.read_text().strip() != ""),
+                    "the child never recorded its pid",
+                )
+                child = int(pidfile.read_text())
+                ringer.attach_windows_job(proc)
+                await ringer.terminate_process_group(proc)
+                self.assertTrue(
+                    await wait_until(lambda: not pid_alive(child)),
+                    f"child {child} that escaped the job survived the kill",
+                )
+            finally:
+                ringer.release_windows_job(proc)
+                if child and pid_alive(child):
+                    force_kill(child)
 
     async def test_failed_assignment_fails_open_to_taskkill(self) -> None:
         k32 = ringer._windows_kernel32()

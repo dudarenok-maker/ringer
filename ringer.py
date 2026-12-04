@@ -11683,8 +11683,22 @@ def terminate_windows_job(proc: asyncio.subprocess.Process) -> bool:
         return False
 
 
+async def kill_windows_tree_and_job(proc: asyncio.subprocess.Process) -> bool:
+    """Run both Windows kill mechanisms; True when either took effect.
+
+    TerminateJobObject succeeds even when the process doing the work escaped
+    the job (spawned before assignment), so it cannot stand in for taskkill:
+    taskkill /T runs first while the root is alive (it reaches the live tree,
+    escapees included), then the job takes whatever is left, orphans included.
+    """
+    tree_killed = False
+    if proc.returncode is None:
+        tree_killed = await kill_windows_process_tree(proc)
+    return terminate_windows_job(proc) or tree_killed
+
+
 async def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
-    if os.name == "nt" and (terminate_windows_job(proc) or await kill_windows_process_tree(proc)):
+    if os.name == "nt" and await kill_windows_tree_and_job(proc):
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -11698,7 +11712,7 @@ async def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
 
 
 async def kill_process_group(proc: asyncio.subprocess.Process) -> None:
-    if os.name == "nt" and (terminate_windows_job(proc) or await kill_windows_process_tree(proc)):
+    if os.name == "nt" and await kill_windows_tree_and_job(proc):
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
