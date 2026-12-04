@@ -12133,8 +12133,13 @@ def ringer_hook_command(action: str) -> str:
         # interpreter running this install. Claude Code runs hook commands
         # through Git Bash there: forward-slash paths in double quotes work in
         # bash and in cmd.exe alike, and survive spaces in either path.
-        interpreter = PureWindowsPath(sys.executable).as_posix()
-        return f'"{interpreter}" "{hook_path.as_posix()}" {action}'
+        # Inside bash double quotes, $ and ` still expand (and \ escapes), so
+        # backslash-escape them; Windows paths cannot contain a double quote.
+        def bash_dq(path: str) -> str:
+            return re.sub(r"([\\$`])", r"\\\1", path)
+
+        interpreter = bash_dq(PureWindowsPath(sys.executable).as_posix())
+        return f'"{interpreter}" "{bash_dq(hook_path.as_posix())}" {action}'
     return f"python3 {shlex.quote(str(hook_path))} {action}"
 
 

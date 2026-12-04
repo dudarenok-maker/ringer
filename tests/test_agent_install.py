@@ -214,8 +214,25 @@ class HookCommandShapeTests(unittest.TestCase):
         old = {"command": "python3 /x/hooks/ringer_nudge.py pre-bash"}
         self.assertTrue(ringer.hook_command_contains(old))
 
-    @unittest.skipUnless(sys.platform == "win32", "runs the Windows command shape")
-    def test_windows_command_launches_the_hook_through_bash(self) -> None:
+    def test_windows_escapes_bash_special_characters_in_paths(self) -> None:
+        from pathlib import PureWindowsPath
+        from unittest import mock
+
+        ringer = self.import_ringer()
+        fake_root = PureWindowsPath(r"C:\work\$HOME`id`\ringer")
+        fake_python = r"C:\Py$X\python.exe"
+        with mock.patch.object(ringer.os, "name", "nt"), \
+                mock.patch.object(ringer, "repo_root", return_value=fake_root), \
+                mock.patch.object(ringer.sys, "executable", fake_python):
+            command = ringer.ringer_hook_command("pre-bash")
+        self.assertEqual(
+            '"C:/Py\\$X/python.exe" '
+            '"C:/work/\\$HOME\\`id\\`/ringer/hooks/ringer_nudge.py" pre-bash',
+            command,
+        )
+        self.assertTrue(ringer.hook_command_contains({"command": command}))
+
+    def find_bash(self) -> str:
         import shutil
 
         bash = shutil.which("bash")
@@ -226,6 +243,11 @@ class HookCommandShapeTests(unittest.TestCase):
             bash = str(candidate) if candidate and candidate.exists() else None
         if bash is None:
             self.skipTest("no bash on PATH")
+        return bash
+
+    @unittest.skipUnless(sys.platform == "win32", "runs the Windows command shape")
+    def test_windows_command_launches_the_hook_through_bash(self) -> None:
+        bash = self.find_bash()
         ringer = self.import_ringer()
         command = ringer.ringer_hook_command("pre-bash")
         payload = json.dumps({"tool_input": {"command": "ls"}})
@@ -239,6 +261,32 @@ class HookCommandShapeTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertNotIn("not found", proc.stderr)
+
+    @unittest.skipUnless(sys.platform == "win32", "runs the Windows command shape")
+    def test_windows_command_launches_the_hook_from_a_dollar_directory(self) -> None:
+        import shutil
+        from unittest import mock
+
+        bash = self.find_bash()
+        ringer = self.import_ringer()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "$HOME" / "ringer"
+            (repo / "hooks").mkdir(parents=True)
+            shutil.copy2(ROOT / "hooks" / "ringer_nudge.py", repo / "hooks" / "ringer_nudge.py")
+            with mock.patch.object(ringer, "repo_root", return_value=repo):
+                command = ringer.ringer_hook_command("pre-bash")
+            payload = json.dumps({"tool_input": {"command": "ls"}})
+            proc = subprocess.run(
+                [bash, "-c", command],
+                input=payload,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertNotIn("No such file", proc.stderr)
+        self.assertNotIn("can't open file", proc.stderr)
 
 
 if __name__ == "__main__":
