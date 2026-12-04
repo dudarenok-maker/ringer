@@ -12196,7 +12196,18 @@ def merge_ringer_hook(settings: dict[str, Any], event: str, matcher: str, comman
     if not isinstance(groups, list):
         raise ValueError(f"settings hooks.{event} field must be a JSON array")
     if event_has_ringer_hook(groups):
-        return False
+        # A reinstall must upgrade a stale command (e.g. the old python3 one
+        # on Windows) in place, not leave it behind forever.
+        updated = False
+        for group in groups:
+            handlers = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(handlers, list):
+                continue
+            for handler in handlers:
+                if hook_command_contains(handler) and handler.get("command") != command:
+                    handler["command"] = command
+                    updated = True
+        return updated
     groups.append(
         {
             "matcher": matcher,

@@ -289,5 +289,56 @@ class HookCommandShapeTests(unittest.TestCase):
         self.assertNotIn("can't open file", proc.stderr)
 
 
+class MergeRingerHookTests(unittest.TestCase):
+    NEW = '"C:/py/python.exe" "C:/r/hooks/ringer_nudge.py" pre-bash'
+    OLD = "python3 'C:/r/hooks/ringer_nudge.py' pre-bash"
+
+    def import_ringer(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import ringer
+        finally:
+            sys.path.remove(str(ROOT))
+        return ringer
+
+    def test_stale_command_is_rewritten_in_place_and_reports_a_change(self) -> None:
+        ringer = self.import_ringer()
+        settings = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "extra": 1,
+                        "hooks": [
+                            {"type": "command", "command": "echo keep"},
+                            {"type": "command", "command": self.OLD, "timeout": 5},
+                        ],
+                    }
+                ]
+            }
+        }
+        self.assertTrue(ringer.merge_ringer_hook(settings, "PreToolUse", "Bash", self.NEW))
+        groups = settings["hooks"]["PreToolUse"]
+        self.assertEqual(1, len(groups))
+        self.assertEqual(1, groups[0]["extra"])
+        self.assertEqual(
+            [
+                {"type": "command", "command": "echo keep"},
+                {"type": "command", "command": self.NEW, "timeout": 5},
+            ],
+            groups[0]["hooks"],
+        )
+        self.assertFalse(ringer.merge_ringer_hook(settings, "PreToolUse", "Bash", self.NEW))
+
+    def test_fresh_settings_get_the_entry_appended(self) -> None:
+        ringer = self.import_ringer()
+        settings: dict = {}
+        self.assertTrue(ringer.merge_ringer_hook(settings, "PreToolUse", "Bash", self.NEW))
+        self.assertEqual(
+            [{"matcher": "Bash", "hooks": [{"type": "command", "command": self.NEW}]}],
+            settings["hooks"]["PreToolUse"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
