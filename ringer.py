@@ -10079,6 +10079,7 @@ class Verifier:
 
     @staticmethod
     async def _run_check(command: str, cwd: Path) -> tuple[int | None, bool, str]:
+        prepare_windows_job()
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(cwd),
@@ -10095,6 +10096,7 @@ class Verifier:
         reader = asyncio.create_task(read_stream_into(proc.stdout, capture))
         timed_out = False
         try:
+            attach_windows_job(proc)
             if not await wait_for_exit_and_eof(proc, reader, CHECK_TIMEOUT_S):
                 timed_out = True
                 await terminate_process_group(proc)
@@ -10115,10 +10117,13 @@ class Verifier:
                         await asyncio.wait_for(proc.wait(), timeout=5)
             raise
         finally:
-            if not reader.done():
-                reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reader
+            try:
+                if not reader.done():
+                    reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reader
+            finally:
+                release_windows_job(proc)
         output = capture.text()
         if timed_out:
             output += f"\n[ringer.py] check timed out after {CHECK_TIMEOUT_S}s\n"
@@ -10542,6 +10547,7 @@ class RingerRunner:
         except OSError as exc:
             return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
         async with AsyncFileCloser(log_fh):
+            prepare_windows_job()
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -10559,28 +10565,32 @@ class RingerRunner:
             with self.lock:
                 runtime.worker_pid = proc.pid
             self.active_processes[proc.pid] = proc
+            attach_windows_job(proc)
             reader = asyncio.create_task(self._tee_stream(proc, log_fh, capture))
             timed_out = False
             try:
-                await asyncio.wait_for(proc.wait(), timeout=runtime.task.timeout_s)
-            except asyncio.TimeoutError:
-                timed_out = True
-                await terminate_process_group(proc)
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=5)
+                    await asyncio.wait_for(proc.wait(), timeout=runtime.task.timeout_s)
                 except asyncio.TimeoutError:
-                    await kill_process_group(proc)
-                    with contextlib.suppress(asyncio.TimeoutError):
+                    timed_out = True
+                    await terminate_process_group(proc)
+                    try:
                         await asyncio.wait_for(proc.wait(), timeout=5)
-            try:
-                await asyncio.wait_for(reader, timeout=5)
-            except asyncio.TimeoutError:
-                reader.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await reader
-            # A worker that outlived both kills stays tracked, so kill_all_workers can still reach it.
-            if proc.returncode is not None:
-                self.active_processes.pop(proc.pid, None)
+                    except asyncio.TimeoutError:
+                        await kill_process_group(proc)
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(proc.wait(), timeout=5)
+                try:
+                    await asyncio.wait_for(reader, timeout=5)
+                except asyncio.TimeoutError:
+                    reader.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await reader
+                # A worker that outlived both kills stays tracked, so kill_all_workers can still reach it.
+                if proc.returncode is not None:
+                    self.active_processes.pop(proc.pid, None)
+            finally:
+                release_windows_job(proc)
         output_tail = capture.text()
         tokens = parse_token_count(output_tail, engine.token_regex)
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)
@@ -11474,6 +11484,161 @@ def append_text(path: Path, text: str) -> None:
         fh.write(text)
 
 
+class WindowsJob:
+    """A Job Object that kills every process in it when terminated or closed.
+
+    taskkill /T walks down from a live root, so it cannot reach a grandchild
+    whose parent has already exited; the job holds on to it regardless. The
+    accepted gap is a child spawned before assignment, which escapes.
+    """
+
+    def __init__(self, handle: int, kernel32: Any) -> None:
+        self._handle: int | None = handle
+        self._kernel32 = kernel32
+
+    def terminate(self) -> bool:
+        if self._handle is None:
+            return False
+        return bool(self._kernel32.TerminateJobObject(self._handle, 1))
+
+    def close(self) -> None:
+        """Close the handle; KILL_ON_JOB_CLOSE then ends any straggler. Idempotent."""
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            self._kernel32.CloseHandle(handle)
+
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+_windows_kernel32_cache: Any = None
+
+
+def _windows_kernel32() -> Any:
+    """kernel32 with the Job Object signatures declared, or None off Windows."""
+    global _windows_kernel32_cache
+    if os.name != "nt":
+        return None
+    if _windows_kernel32_cache is None:
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimit),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.ExtendedLimit = ExtendedLimit  # type: ignore[attr-defined]
+        _windows_kernel32_cache = k32
+    return _windows_kernel32_cache
+
+
+def create_windows_job(pid: int) -> WindowsJob | None:
+    """Put pid in a new kill-on-close Job Object; None on any Win32 failure (fail open)."""
+    try:
+        import ctypes
+
+        k32 = _windows_kernel32()
+        if k32 is None:
+            return None
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        process = None
+        try:
+            info = k32.ExtendedLimit()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                job,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            ):
+                raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
+            process = k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+            if not process:
+                raise OSError(ctypes.get_last_error(), "OpenProcess failed")
+            if not k32.AssignProcessToJobObject(job, process):
+                raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+        except Exception:
+            k32.CloseHandle(job)
+            return None
+        finally:
+            if process:
+                k32.CloseHandle(process)
+        return WindowsJob(job, k32)
+    except Exception:
+        return None
+
+
+def prepare_windows_job() -> None:
+    """Load ctypes/kernel32 BEFORE a spawn, so assignment right after it is not slowed
+    by the one-time import while the new process starts its own children (those escape)."""
+    with contextlib.suppress(Exception):
+        _windows_kernel32()
+
+
+def attach_windows_job(proc: asyncio.subprocess.Process) -> None:
+    """Right after spawn: give a Windows check/worker its own job. No-op elsewhere."""
+    if os.name != "nt":
+        return
+    job = create_windows_job(proc.pid)
+    if job is None:
+        return
+    try:
+        proc._ringer_job = job  # type: ignore[attr-defined]
+    except Exception:
+        job.close()
+
+
+def release_windows_job(proc: asyncio.subprocess.Process) -> None:
+    """Close the process's job once its run is finished; safe to call repeatedly."""
+    job = getattr(proc, "_ringer_job", None)
+    if job is not None:
+        with contextlib.suppress(Exception):
+            job.close()
+
+
 async def kill_windows_process_tree(proc: asyncio.subprocess.Process) -> bool:
     """Kill proc and every descendant on Windows; False when taskkill could not.
 
@@ -11507,8 +11672,19 @@ async def kill_windows_process_tree(proc: asyncio.subprocess.Process) -> bool:
         return False
 
 
+def terminate_windows_job(proc: asyncio.subprocess.Process) -> bool:
+    """Kill everything in proc's job, even when the root already exited; False if no usable job."""
+    job = getattr(proc, "_ringer_job", None)
+    if job is None:
+        return False
+    try:
+        return job.terminate()
+    except Exception:
+        return False
+
+
 async def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
-    if os.name == "nt" and await kill_windows_process_tree(proc):
+    if os.name == "nt" and (terminate_windows_job(proc) or await kill_windows_process_tree(proc)):
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -11522,7 +11698,7 @@ async def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
 
 
 async def kill_process_group(proc: asyncio.subprocess.Process) -> None:
-    if os.name == "nt" and await kill_windows_process_tree(proc):
+    if os.name == "nt" and (terminate_windows_job(proc) or await kill_windows_process_tree(proc)):
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
