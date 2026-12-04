@@ -69,12 +69,15 @@ async def wait_until(predicate, timeout: float = 5.0) -> bool:
 
 
 class FakeKernel32:
-    def __init__(self, terminate_ok: bool = True) -> None:
+    def __init__(self, terminate_ok: bool = True, order: list[str] | None = None) -> None:
         self.terminate_ok = terminate_ok
+        self.order = order
         self.terminated: list[int] = []
         self.closed: list[int] = []
 
     def TerminateJobObject(self, handle: int, code: int) -> int:
+        if self.order is not None:
+            self.order.append("job")
         self.terminated.append(handle)
         return 1 if self.terminate_ok else 0
 
@@ -112,14 +115,16 @@ class JobHelperTests(unittest.TestCase):
     def test_live_root_runs_taskkill_then_the_job(self) -> None:
         proc = FakeProc()
         proc.returncode = None
-        k32 = FakeKernel32()
+        order: list[str] = []
+        k32 = FakeKernel32(order=order)
         proc._ringer_job = ringer.WindowsJob(5, k32)
-        taskkill = unittest.mock.AsyncMock(return_value=True)
+        taskkill = unittest.mock.AsyncMock(return_value=True, side_effect=lambda *a, **k: order.append("taskkill") or True)
         with unittest.mock.patch.object(ringer.os, "name", "nt"), \
                 unittest.mock.patch.object(ringer, "kill_windows_process_tree", taskkill):
             asyncio.run(ringer.terminate_process_group(proc))
         taskkill.assert_awaited_once()
         self.assertEqual([5], k32.terminated)
+        self.assertEqual(["taskkill", "job"], order)
 
     def test_failed_job_terminate_falls_back_to_taskkill(self) -> None:
         proc = FakeProc()
