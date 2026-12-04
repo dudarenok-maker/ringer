@@ -931,6 +931,40 @@ class RingerCliTests(unittest.TestCase):
                     os.kill(leftover, signal.SIGTERM)
         self.assertFalse(alive, f"child {child} survived the worker's cancellation")
 
+    def test_worker_job_is_attached_before_the_state_lock_is_taken(self) -> None:
+        # StateWriter holds runner.lock while reading logs; waiting for it between the
+        # spawn and the attach lets the worker's first children escape the job.
+        manifest_path = self.write_manifest(
+            "worker-attach-order",
+            self.manifest(
+                "worker-attach-order",
+                {"key": "order", "engine": "write_done", "spec": "go", "timeout_s": 30, "check": CHECK_PASS},
+            ),
+        )
+        runner = ringer.RingerRunner(
+            ringer.Manifest.from_path(manifest_path),
+            ringer.AppConfig.load(self.config_path),
+            "test-runner",
+            dashboard_enabled=False,
+        )
+        runtime = runner.runtimes[0]
+        seen: list[tuple[object, bool]] = []
+
+        def recording_attach(proc: object) -> None:
+            seen.append((runtime.worker_pid, runner.lock._is_owned()))  # type: ignore[attr-defined]
+
+        async def scenario() -> None:
+            prepared, error = await runner._prepare_taskdir(runtime)
+            self.assertTrue(prepared, error)
+            with unittest.mock.patch.object(ringer, "attach_windows_job", recording_attach):
+                await runner._run_worker(runtime, runtime.task.spec, 1)
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            runner.logger.close()
+        self.assertEqual([(None, False)], seen)
+
     def test_worker_timeout_is_bounded_and_a_surviving_worker_stays_killable(self) -> None:
         # The worker-path twin of the check test above: with both kills disarmed,
         # the post-kill wait must still be bounded, and the surviving worker must

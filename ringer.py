@@ -10562,10 +10562,12 @@ class RingerRunner:
                 log_fh.write(message.encode("utf-8", errors="replace"))
                 log_fh.flush()
                 return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
+            # Before taking self.lock: StateWriter holds it while reading logs, and any
+            # wait here lets the worker's first children escape the job.
+            attach_windows_job(proc)
             with self.lock:
                 runtime.worker_pid = proc.pid
             self.active_processes[proc.pid] = proc
-            attach_windows_job(proc)
             reader = asyncio.create_task(self._tee_stream(proc, log_fh, capture))
             timed_out = False
             try:
