@@ -736,18 +736,22 @@ class RealRegistryDefaultsTests(unittest.TestCase):
         )
 
     def test_current_claude_and_cline_free_models_resolve_registered(self) -> None:
-        # The claude lane now runs claude-sonnet-5-5 and cline-free runs
+        # The claude lane now runs claude-sonnet-5-6, claude-opus (the
+        # supervise lane) runs claude-opus-5-6, and cline-free runs
         # cline-free/mimo-v2.6-flash (was step-5-preview, open-engine#102,
         # retired 2026-10-15). Unregistered, each
         # resolved as lab "(unverified)" / confidence "fallback". The defaults
         # must point at the current keys; the older entries stay (append-only).
         registry = self._real_registry()
-        for engine, slug, lab, display, access, old_slug in (
-            ("claude", "claude-sonnet-5-5", "Anthropic", "Claude Sonnet 5.5",
-             "Max 20x plan", "claude-sonnet-5"),
+        for engine, slug, lab, display, access, harness, old_slugs in (
+            ("claude", "claude-sonnet-5-6", "Anthropic", "Claude Sonnet 5.6",
+             "Max 20x plan", "Claude Code",
+             ("claude-sonnet-5", "claude-sonnet-5-5")),
+            ("claude-opus", "claude-opus-5-6", "Anthropic", "Claude Opus 5.6",
+             "Max 20x plan", "Claude Code", ("claude-opus-5-5",)),
             ("cline-free", "cline-free/mimo-v2.6-flash", "Xiaomi",
-             "MiMo-V2.6-Flash", "Cline free tier",
-             "cline-free/step-5-preview"),
+             "MiMo-V2.6-Flash", "Cline free tier", "Cline CLI",
+             ("cline-free/step-5-preview",)),
         ):
             with self.subTest(engine=engine):
                 self.assertEqual(registry.defaults.get(engine), slug)
@@ -756,8 +760,12 @@ class RealRegistryDefaultsTests(unittest.TestCase):
                 self.assertEqual(identity.lab, lab)
                 self.assertEqual(identity.model_display, display)
                 self.assertEqual(identity.access, access)
+                self.assertEqual(identity.harness, harness)
                 self.assertNotEqual(identity.confidence, "fallback")
-                self.assertFalse(registry.resolve(engine, old_slug).unregistered)
+                for old_slug in old_slugs:
+                    self.assertFalse(
+                        registry.resolve(engine, old_slug).unregistered, old_slug
+                    )
 
     def test_retired_cline_key_and_its_successor_share_one_scoreboard_row(
         self,

@@ -173,7 +173,7 @@ last_verified = 2026-07-10
 [engines.claude]
 harness = "Claude Code"
 access = "Max 20x plan"          # operator-confirmed 2026-08-18
-default_model_key = "claude-sonnet-5-5"
+default_model_key = "claude-sonnet-5-6"
 
 [engines.claude.models."claude-sonnet-5"]
 display = "Claude Sonnet 5"
@@ -183,7 +183,7 @@ source = "~/.config/ringer/config.toml [engines.claude] args_template"
 last_verified = 2026-08-18
 
 [engines.claude.models."claude-sonnet-5-5"]
-# CURRENT (and the default_model_key above). The open-engine claude lane moved
+# SUPERSEDED 2026-12-22 by "claude-sonnet-5-6" below. The open-engine claude lane moved
 # from claude-sonnet-5 to claude-sonnet-5-5; the older entry stays for every
 # run logged before the move (append-only). Lane moved 2026-10-10
 # (open-engine#103).
@@ -192,6 +192,39 @@ lab = "Anthropic"
 confidence = "verified"     # same mechanism as claude-sonnet-5: pinned on the command line via --model, so the recorded slug is true by construction
 source = "~/.config/ringer/config.toml [engines.claude] args_template; runs.jsonl rows recording claude-sonnet-5-5"
 last_verified = 2026-10-16
+
+[engines.claude.models."claude-sonnet-5-6"]
+# CURRENT (and the default_model_key above). Lane moved 2026-12-22
+# (open-engine#142); the older entries stay for runs logged before the move.
+display = "Claude Sonnet 5.6"
+lab = "Anthropic"
+confidence = "verified"     # same mechanism as claude-sonnet-5: pinned on the command line via --model, so the recorded slug is true by construction
+source = "~/.config/ringer/config.toml [engines.claude] args_template"
+last_verified = 2026-12-22
+
+# claude-opus: open-engine's pinned supervise lane. Same CLI and plan as the
+# claude engine; it had no block here until 2026-12-22.
+[engines.claude-opus]
+harness = "Claude Code"
+access = "Max 20x plan"          # same Claude login as [engines.claude]
+default_model_key = "claude-opus-5-6"
+
+[engines.claude-opus.models."claude-opus-5-5"]
+# SUPERSEDED 2026-12-22 by "claude-opus-5-6" below; kept for earlier runs.
+display = "Claude Opus 5.5"
+lab = "Anthropic"
+confidence = "verified"     # pinned on the command line via --model, so the recorded slug is true by construction
+source = "~/.config/ringer/config.toml [engines.claude-opus] args_template; runs.jsonl rows recording claude-opus-5-5"
+last_verified = 2026-12-22
+
+[engines.claude-opus.models."claude-opus-5-6"]
+# CURRENT (and the default_model_key above). Lane moved 2026-12-22
+# (open-engine#142).
+display = "Claude Opus 5.6"
+lab = "Anthropic"
+confidence = "verified"     # pinned on the command line via --model, so the recorded slug is true by construction
+source = "~/.config/ringer/config.toml [engines.claude-opus] args_template"
+last_verified = 2026-12-22
 
 # RETIRED 2026-10-08 (open-engine#97): the lane/engine key `cline` was renamed
 # `cline-pass-deepseek41flash` (see the three cline-pass-* tables below). No
