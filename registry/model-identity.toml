@@ -214,7 +214,7 @@ default_model_key = "claude-opus-5-6"
 display = "Claude Opus 5.5"
 lab = "Anthropic"
 confidence = "verified"     # pinned on the command line via --model, so the recorded slug is true by construction
-source = "~/.config/ringer/config.toml [engines.claude-opus] args_template"
+source = "~/.config/ringer/config.toml [engines.claude-opus] args_template; runs.jsonl rows recording claude-opus-5-5"
 last_verified = 2026-12-22
 
 [engines.claude-opus.models."claude-opus-5-6"]

@@ -743,14 +743,15 @@ class RealRegistryDefaultsTests(unittest.TestCase):
         # resolved as lab "(unverified)" / confidence "fallback". The defaults
         # must point at the current keys; the older entries stay (append-only).
         registry = self._real_registry()
-        for engine, slug, lab, display, access, old_slug in (
+        for engine, slug, lab, display, access, harness, old_slugs in (
             ("claude", "claude-sonnet-5-6", "Anthropic", "Claude Sonnet 5.6",
-             "Max 20x plan", "claude-sonnet-5-5"),
+             "Max 20x plan", "Claude Code",
+             ("claude-sonnet-5", "claude-sonnet-5-5")),
             ("claude-opus", "claude-opus-5-6", "Anthropic", "Claude Opus 5.6",
-             "Max 20x plan", "claude-opus-5-5"),
+             "Max 20x plan", "Claude Code", ("claude-opus-5-5",)),
             ("cline-free", "cline-free/mimo-v2.6-flash", "Xiaomi",
-             "MiMo-V2.6-Flash", "Cline free tier",
-             "cline-free/step-5-preview"),
+             "MiMo-V2.6-Flash", "Cline free tier", "Cline CLI",
+             ("cline-free/step-5-preview",)),
         ):
             with self.subTest(engine=engine):
                 self.assertEqual(registry.defaults.get(engine), slug)
@@ -759,8 +760,12 @@ class RealRegistryDefaultsTests(unittest.TestCase):
                 self.assertEqual(identity.lab, lab)
                 self.assertEqual(identity.model_display, display)
                 self.assertEqual(identity.access, access)
+                self.assertEqual(identity.harness, harness)
                 self.assertNotEqual(identity.confidence, "fallback")
-                self.assertFalse(registry.resolve(engine, old_slug).unregistered)
+                for old_slug in old_slugs:
+                    self.assertFalse(
+                        registry.resolve(engine, old_slug).unregistered, old_slug
+                    )
 
     def test_retired_cline_key_and_its_successor_share_one_scoreboard_row(
         self,
