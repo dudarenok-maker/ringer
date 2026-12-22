@@ -736,15 +736,18 @@ class RealRegistryDefaultsTests(unittest.TestCase):
         )
 
     def test_current_claude_and_cline_free_models_resolve_registered(self) -> None:
-        # The claude lane now runs claude-sonnet-5-5 and cline-free runs
+        # The claude lane now runs claude-sonnet-5-6, claude-opus (the
+        # supervise lane) runs claude-opus-5-6, and cline-free runs
         # cline-free/mimo-v2.6-flash (was step-5-preview, open-engine#102,
         # retired 2026-10-15). Unregistered, each
         # resolved as lab "(unverified)" / confidence "fallback". The defaults
         # must point at the current keys; the older entries stay (append-only).
         registry = self._real_registry()
         for engine, slug, lab, display, access, old_slug in (
-            ("claude", "claude-sonnet-5-5", "Anthropic", "Claude Sonnet 5.5",
-             "Max 20x plan", "claude-sonnet-5"),
+            ("claude", "claude-sonnet-5-6", "Anthropic", "Claude Sonnet 5.6",
+             "Max 20x plan", "claude-sonnet-5-5"),
+            ("claude-opus", "claude-opus-5-6", "Anthropic", "Claude Opus 5.6",
+             "Max 20x plan", "claude-opus-5-5"),
             ("cline-free", "cline-free/mimo-v2.6-flash", "Xiaomi",
              "MiMo-V2.6-Flash", "Cline free tier",
              "cline-free/step-5-preview"),
