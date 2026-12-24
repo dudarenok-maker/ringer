@@ -194,6 +194,48 @@ class RingerCliTests(unittest.TestCase):
         self.assertEqual(len(state_files), 1)
         return json.loads(state_files[0].read_text(encoding="utf-8"))
 
+    @unittest.skipIf(os.name == "nt", "the demo checks are POSIX shell (printf, diff, braces)")
+    def test_demo_alpha_check_requires_exactly_one_trailing_newline(self) -> None:
+        manifest_path = ringer.create_demo_manifest()
+        self.addCleanup(shutil.rmtree, manifest_path.parent)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        alpha_task = next(task for task in manifest["tasks"] if task["key"] == "alpha")
+        check = alpha_task["check"]
+        self.assertIsInstance(check, str)
+
+        taskdir = self.root / "demo-alpha"
+        taskdir.mkdir()
+        output_path = taskdir / "alpha.txt"
+        cases = (
+            ("no trailing newline", b"alpha ready", 1),
+            ("one trailing newline", b"alpha ready\n", 0),
+            ("two trailing newlines", b"alpha ready\n\n", 1),
+            ("punctuation mismatch", b"alpha ready.", 1),
+            ("missing file", None, 1),
+        )
+
+        for label, contents, expected_returncode in cases:
+            with self.subTest(case=label):
+                output_path.unlink(missing_ok=True)
+                if contents is not None:
+                    output_path.write_bytes(contents)
+                result = subprocess.run(
+                    check,
+                    cwd=taskdir,
+                    shell=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+                self.assertEqual(
+                    expected_returncode,
+                    result.returncode,
+                    result.stdout.decode("utf-8", errors="replace"),
+                )
+                if expected_returncode:
+                    self.assertIn(b"FAIL:", result.stdout)
+
     def test_failing_check_output_is_logged_and_injected_into_retry(self) -> None:
         manifest = self.write_manifest(
             "diagnostic-fail",
@@ -1316,77 +1358,49 @@ class OpenEngineLaneStatusPathConfigTests(unittest.TestCase):
             ringer.OPEN_ENGINE_LANE_STATUS_PATH = original
 
 
-class InjectLanesPanelTests(unittest.TestCase):
-    BASE_HTML = (
-        "<html>\n  <head><style>\n    main {\n    }\n    </style></head>\n"
-        "  <body>\n    <main>\n      <section id=\"other\"></section>\n    </main>\n"
-        "    <script>\n    tickClock();\n    </script>\n  </body>\n</html>\n"
-    )
+def ringside_source(name: str) -> str:
+    return ringer.RINGSIDE_HTML_PATH.with_name(name).read_text(encoding="utf-8")
 
-    def test_a_missing_style_anchor_is_a_full_no_op_not_a_partial_injection(self) -> None:
-        # Checking only the <main> anchor and then firing three independent
-        # .replace() calls let a renamed CSS selector ship an unstyled panel
-        # with the guard reporting nothing wrong - reproduced against the
-        # real ringside.html by mutating "main {" alone. All three anchors
-        # must be present or none of the three edits happen.
-        broken = self.BASE_HTML.replace("    main {\n", "    main{\n")
-        html = ringer.inject_lanes_panel_into_ringside_html(broken)
-        self.assertEqual(html, broken)
-        self.assertNotIn('id="lanes-panel"', html)
 
-    def test_a_missing_script_anchor_is_a_full_no_op_not_a_partial_injection(self) -> None:
-        # The matching failure mode: a renamed bootstrap call ships a
-        # section+CSS with no installLanesPanel() call anywhere, so the
-        # empty <section> stays hidden by .lanes-panel:empty forever.
-        broken = self.BASE_HTML.replace("    tickClock();\n", "    startClock();\n")
-        html = ringer.inject_lanes_panel_into_ringside_html(broken)
-        self.assertEqual(html, broken)
-        self.assertNotIn('id="lanes-panel"', html)
+def ringside_function(name: str) -> str:
+    """One Ringside panel installer plus the page helpers it uses, runnable under Node."""
+    source = ringside_source("ringside.js")
+    helpers = source[source.index("  const $ = (id)") : source.index("  const storage = ")]
+    parts = []
+    for signature in ("async function request", f"function {name}"):
+        match = re.search(rf"  {re.escape(signature)}\(.*?\n  \}}\n", source, re.S)
+        assert match is not None, f"could not extract {signature}() from ringside.js"
+        parts.append(match.group(0))
+    return "\n".join([helpers, "const bridge = undefined;", *parts])
 
-    def test_injects_panel_script_and_style_once(self) -> None:
-        html = ringer.inject_lanes_panel_into_ringside_html(self.BASE_HTML)
-        self.assertIn('id="lanes-panel"', html)
-        self.assertIn("installLanesPanel();\n    tickClock();", html)
-        self.assertIn(".lanes-panel {", html)
+
+class LanesPanelMarkupTests(unittest.TestCase):
+    def test_page_script_and_style_all_carry_the_panel(self) -> None:
+        # The panel is spread over three files; any one missing ships it
+        # unstyled, inert or absent.
+        self.assertEqual(1, ringer.read_ringside_html().count('id="lanes-panel"'))
+        self.assertIn(".lanes-panel {", ringside_source("ringside.css"))
+        self.assertEqual(1, ringside_source("ringside.js").count("\n  installLanesPanel();\n"))
 
     def test_the_chip_row_is_centered(self) -> None:
-        html = ringer.inject_lanes_panel_into_ringside_html(self.BASE_HTML)
-        style_block = html[html.index(".lanes-panel {"):html.index(".lane-chip {")]
+        css = ringside_source("ringside.css")
+        style_block = css[css.index(".lanes-panel {") : css.index(".lane-chip {")]
         self.assertIn("justify-content: center", style_block)
 
-    def test_panel_lands_before_existing_main_content_not_after(self) -> None:
-        html = ringer.inject_lanes_panel_into_ringside_html(self.BASE_HTML)
-        self.assertLess(html.index('id="lanes-panel"'), html.index('id="other"'))
-
-    def test_is_idempotent_on_html_that_already_carries_the_panel(self) -> None:
-        once = ringer.inject_lanes_panel_into_ringside_html(self.BASE_HTML)
-        twice = ringer.inject_lanes_panel_into_ringside_html(once)
-        self.assertEqual(once, twice)
-
-    def test_missing_main_anchor_is_a_no_op_not_a_crash(self) -> None:
-        html = "<html><body>no main tag here</body></html>"
-        self.assertEqual(ringer.inject_lanes_panel_into_ringside_html(html), html)
-
-    def test_injects_cleanly_into_the_real_ringside_html(self) -> None:
-        # Every test above runs against a 4-line synthetic fixture. The three
-        # anchors this injector depends on are real strings in a real,
-        # independently-maintained file (dashboard/ringside.html) that other
-        # work can rename without ever touching this file - this is the one
-        # test that would actually catch that.
-        real_html = ringer.RINGSIDE_HTML_PATH.read_text(encoding="utf-8")
-        injected = ringer.inject_lanes_panel_into_ringside_html(real_html)
-        self.assertIn('id="lanes-panel"', injected)
-        self.assertIn("installLanesPanel();", injected)
-        self.assertIn(".lanes-panel {", injected)
-        self.assertNotEqual(injected, real_html)
+    def test_panel_lands_above_every_view(self) -> None:
+        html = ringer.read_ringside_html()
+        main = html.index('<main id="main">')
+        self.assertLess(main, html.index('id="lanes-panel"'))
+        for view in ("runs-panel", "artifacts-panel", "models-panel", "logs-panel"):
+            self.assertLess(html.index('id="lanes-panel"'), html.index(f'id="{view}"'))
 
 
 class LanesPanelBrowserBehaviorTests(unittest.TestCase):
-    """Exercises the INJECTED JAVASCRIPT itself under Node, with document/
-    fetch stubbed - the two blocking findings here (stale data rendering as
-    live; one malformed row freezing every other lane's chip forever) are
-    both behaviour of that script, not of the Python string-injection around
-    it, so a Python-only test suite could not have caught either one."""
+    """Exercises installLanesPanel() from ringside.js under Node, with
+    document/fetch stubbed - the two blocking findings here (stale data
+    rendering as live; one malformed row freezing every other lane's chip
+    forever) are both behaviour of that script, so a Python-only test suite
+    could not have caught either one."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1394,15 +1408,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         if node is None:
             raise unittest.SkipTest("node not on PATH")
         cls.node = node
-        real_html = ringer.RINGSIDE_HTML_PATH.read_text(encoding="utf-8")
-        injected = ringer.inject_lanes_panel_into_ringside_html(real_html)
-        match = re.search(
-            r"(function installLanesPanel\(\) \{.*?\n    \})\n\n    installLanesPanel\(\);",
-            injected,
-            re.S,
-        )
-        assert match is not None, "could not extract installLanesPanel() from the injected html"
-        cls.js_function = match.group(1)
+        cls.js_function = ringside_function("installLanesPanel")
 
     def run_js(self, harness: str) -> dict[str, object]:
         # installLanesPanel() calls setInterval(), which keeps Node's event
@@ -1438,7 +1444,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         fakePanel.classList = { toggle(name, on) { fakePanel.className = on ? name : ''; }, remove() { fakePanel.className = ''; } };
         global.document = { getElementById: id => (id === 'lanes-panel' ? fakePanel : null) };
         const oldIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
-        global.fetch = async () => ({ json: async () => ({ generated_utc: oldIso, lanes: [{ engine: 'cline', state: 'running', running_minutes: 12 }] }) });
+        global.fetch = async () => ({ ok: true, json: async () => ({ generated_utc: oldIso, lanes: [{ engine: 'cline', state: 'running', running_minutes: 12 }] }) });
         installLanesPanel();
         await new Promise(r => setTimeout(r, 50));
         console.log(JSON.stringify({ staleClass: fakePanel.className, html: fakePanel.innerHTML }));
@@ -1453,7 +1459,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         fakePanel.classList = { toggle(name, on) { fakePanel.className = on ? name : ''; }, remove() { fakePanel.className = ''; } };
         global.document = { getElementById: id => (id === 'lanes-panel' ? fakePanel : null) };
         const freshIso = new Date().toISOString();
-        global.fetch = async () => ({ json: async () => ({ generated_utc: freshIso, lanes: [{ engine: 'cline', state: 'running', running_minutes: 12 }] }) });
+        global.fetch = async () => ({ ok: true, json: async () => ({ generated_utc: freshIso, lanes: [{ engine: 'cline', state: 'running', running_minutes: 12 }] }) });
         installLanesPanel();
         await new Promise(r => setTimeout(r, 50));
         console.log(JSON.stringify({ staleClass: fakePanel.className, html: fakePanel.innerHTML }));
@@ -1472,7 +1478,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         fakePanel.classList = { toggle(name, on) { fakePanel.className = on ? name : ''; }, remove() { fakePanel.className = ''; } };
         global.document = { getElementById: id => (id === 'lanes-panel' ? fakePanel : null) };
         const nowIso = new Date().toISOString();
-        global.fetch = async () => ({ json: async () => ({ generated_utc: nowIso, lanes: [
+        global.fetch = async () => ({ ok: true, json: async () => ({ generated_utc: nowIso, lanes: [
           { engine: 'claude', state: 'idle' }, null,
         ] }) });
         installLanesPanel();
@@ -1484,6 +1490,28 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         self.assertIn("claude", out["html"])
         self.assertIn("state-unknown", out["html"])
 
+    def lane_chips(self, lanes_js: str) -> str:
+        return self.run_js(f"""
+        const fakePanel = {{ hidden: true, innerHTML: '', classList: {{ toggle() {{}}, remove() {{}} }} }};
+        global.document = {{ getElementById: id => (id === 'lanes-panel' ? fakePanel : null) }};
+        const nowIso = new Date().toISOString();
+        global.fetch = async () => ({{ ok: true, json: async () => ({{ generated_utc: nowIso, lanes: {lanes_js} }}) }});
+        installLanesPanel();
+        await new Promise(r => setTimeout(r, 50));
+        console.log(JSON.stringify({{ html: fakePanel.innerHTML }}));
+        """)["html"]
+
+    def test_lane_engine_name_and_tooltip_are_escaped(self) -> None:
+        html = self.lane_chips("""[{ engine: '<img src=x>', state: 'paused', paused_until: '"><script>' }]""")
+        self.assertIn('<span class="lane-engine">&lt;img src=x&gt;</span>', html)
+        self.assertIn('title="state: paused - parked until &quot;&gt;&lt;script&gt;"', html)
+
+    def test_an_unrecognised_lane_state_shows_as_unknown(self) -> None:
+        html = self.lane_chips("[{ engine: 'cline', state: 'rebooting' }]")
+        self.assertIn('class="lane-chip state-unknown" title="state: unknown"', html)
+        self.assertIn('<span class="lane-detail">unknown</span>', html)
+        self.assertNotIn("rebooting", html)
+
     def test_a_wrong_typed_paused_until_degrades_instead_of_throwing(self) -> None:
         # M3-adjacent: paused_until.slice() on a non-string used to be
         # unguarded; still a "chip crashes, others freeze" shape under B2's
@@ -1493,7 +1521,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         fakePanel.classList = { toggle(name, on) { fakePanel.className = on ? name : ''; }, remove() { fakePanel.className = ''; } };
         global.document = { getElementById: id => (id === 'lanes-panel' ? fakePanel : null) };
         const nowIso = new Date().toISOString();
-        global.fetch = async () => ({ json: async () => ({ generated_utc: nowIso, lanes: [
+        global.fetch = async () => ({ ok: true, json: async () => ({ generated_utc: nowIso, lanes: [
           { engine: 'cline-glm', state: 'paused', paused_until: 12345 },
         ] }) });
         installLanesPanel();
@@ -1524,7 +1552,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         // copy of the chip's own MONTHS array, so this can't pass by
         // agreeing with itself.
         const expectedDate = untilDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        global.fetch = async () => ({ json: async () => ({ generated_utc: nowIso, lanes: [
+        global.fetch = async () => ({ ok: true, json: async () => ({ generated_utc: nowIso, lanes: [
           { engine: 'cline-free', state: 'paused', paused_until: untilIso },
         ] }) });
         installLanesPanel();
@@ -1550,7 +1578,7 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         const untilIso = '2026-01-01T00:00:00Z';
         const untilDate = new Date(untilIso);
         const expectedDate = untilDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        global.fetch = async () => ({ json: async () => ({ generated_utc: nowIso, lanes: [
+        global.fetch = async () => ({ ok: true, json: async () => ({ generated_utc: nowIso, lanes: [
           { engine: 'cline-free', state: 'paused', paused_until: untilIso },
         ] }) });
         installLanesPanel();
@@ -1569,13 +1597,13 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         const snapshot = {{ generated_utc: nowIso, lanes: {lanes_js} }};
         const qp = {queue_paused_js};
         if (qp !== undefined) snapshot.queue_paused = qp;
-        global.fetch = async () => ({{ json: async () => snapshot }});
+        global.fetch = async () => ({{ ok: true, json: async () => snapshot }});
         installLanesPanel();
         await new Promise(r => setTimeout(r, 50));
         // Escape non-ASCII so the banner's middle dots survive run_js's
         // text=True decode (the locale codepage on Windows, not UTF-8).
-        const esc = c => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0');
-        console.log(JSON.stringify({{ hidden: fakePanel.hidden, className: fakePanel.className, html: fakePanel.innerHTML }}).replace(/[^\\x00-\\x7f]/g, esc));
+        const ascii = c => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0');
+        console.log(JSON.stringify({{ hidden: fakePanel.hidden, className: fakePanel.className, html: fakePanel.innerHTML }}).replace(/[^\\x00-\\x7f]/g, ascii));
         """
         return self.run_js(harness)
 
@@ -1666,10 +1694,10 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         self.assertEqual(out["className"], "lanes-stale")
         self.assertIn("stale - last updated", html)
 
-    def test_banner_markup_and_style_are_in_the_injected_html(self) -> None:
-        injected = ringer.inject_lanes_panel_into_ringside_html(ringer.RINGSIDE_HTML_PATH.read_text(encoding="utf-8"))
-        self.assertIn(".queue-paused-banner {", injected)
-        self.assertIn(".queue-paused-banner.queue-paused-warn {", injected)
+    def test_banner_styles_are_in_the_stylesheet(self) -> None:
+        css = ringside_source("ringside.css")
+        self.assertIn(".queue-paused-banner {", css)
+        self.assertIn(".queue-paused-banner.queue-paused-warn {", css)
 
 
 class QueuePausedPassThroughTests(unittest.TestCase):
@@ -1971,173 +1999,81 @@ class ActiveRunsRegistrationRaceTests(unittest.TestCase):
         self.assertIn("run-b", final)
 
 
-class NormalizeArtifactStateTests(unittest.TestCase):
-    """normalizeArtifactState() lives in the static dashboard/ringside.html
-    (not one of the Python-side injectors), so this exercises it directly
-    under Node - a real per-run state.json's own "state" field legitimately
-    uses the literal string "finished" (see the rawState handling elsewhere
-    in this file), and library.json's outcome vocabulary is a DIFFERENT,
-    disjoint set (live/died/fail/pass) produced by artifact_outcome_from_state()
-    on the Python side. Folding "finished" into "pass" here used to mean any
-    value from the wrong vocabulary that ever crossed into this path would
-    render as a silent, confident pass."""
-
+class HealthPanelSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        node = shutil.which("node")
-        if node is None:
-            raise unittest.SkipTest("node not on PATH")
-        cls.node = node
-        real_html = ringer.RINGSIDE_HTML_PATH.read_text(encoding="utf-8")
-        match = re.search(
-            r"(function normalizeArtifactState\(value\) \{.*?\n    \})",
-            real_html,
-            re.S,
-        )
-        assert match is not None, "could not extract normalizeArtifactState() from ringside.html"
-        cls.js_function = match.group(1)
+        cls.js = ringside_function("installHealthPanel")
+        cls.click = cls.js[cls.js.index("btn.addEventListener") : cls.js.index("let notifySignature")]
+        cls.poll = cls.js[cls.js.index("async function backgroundPoll") :]
 
-    def normalize(self, value: str) -> str:
-        script = f"""
-        {self.js_function}
-        console.log(JSON.stringify(normalizeArtifactState({value!r})));
-        """
-        result = subprocess.run(
-            [self.node, "--input-type=module", "-e", script],
-            capture_output=True, text=True, timeout=15,
-        )
-        self.assertEqual(result.returncode, 0, f"stdout={result.stdout!r} stderr={result.stderr!r}")
-        return json.loads(result.stdout.strip().splitlines()[-1])
+    def test_page_script_and_style_all_carry_the_panel(self):
+        html = ringer.read_ringside_html()
+        self.assertIn("Check Health", html)
+        for element in ("health-check-btn", "health-badge", "health-dialog", "health-dialog-close",
+                        "health-table", "health-engines-head", "health-engines-table"):
+            self.assertEqual(1, html.count(f'id="{element}"'), element)
+        self.assertRegex(html, r'<dialog\s+id="health-dialog"')
+        self.assertIn(".health-dialog {", ringside_source("ringside.css"))
+        self.assertEqual(1, ringside_source("ringside.js").count("\n  installHealthPanel();\n"))
 
-    def test_the_only_known_library_outcomes_pass_through_unchanged(self):
-        for value in ("live", "pass", "fail", "died"):
-            self.assertEqual(self.normalize(value), value)
+    def test_button_lands_in_the_topbar_and_the_dialog_outside_main(self):
+        # The original panel lived in the runs/models flow and pushed that
+        # content down every time it was checked.
+        html = ringer.read_ringside_html()
+        topbar = html[html.index('class="topbar"') : html.index("</header>")]
+        self.assertIn('id="health-check-btn"', topbar)
+        self.assertGreater(html.index('id="health-dialog"'), html.index("</main>"))
 
-    def test_finished_is_not_silently_folded_into_pass(self):
-        # "finished" belongs to a per-run state.json's own vocabulary, never
-        # to library.json's outcome field - it must not read as a clean pass.
-        self.assertEqual(self.normalize("finished"), "unknown")
-
-    def test_an_unrecognized_value_degrades_to_unknown_not_a_crash_or_a_guess(self):
-        self.assertEqual(self.normalize("cancelled"), "unknown")
-
-
-class InjectHealthPanelTests(unittest.TestCase):
-    def _base_html(self) -> str:
-        return (
-            "<style>\n    main {\n    }\n</style>\n"
-            '<body>\n      <time id="clock" class="clock mono"></time>\n'
-            "    <main>\n    </main>\n"
-            "<script>\n    tickClock();\n</script>\n</body>"
-        )
-
-    def test_injects_the_button_and_dialog(self):
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        self.assertIn('id="health-check-btn"', result)
-        self.assertIn("Check Health", result)
-        self.assertIn('id="health-dialog"', result)
-        self.assertIn("<dialog", result)
-
-    def test_button_lands_in_the_topbar_before_the_clock_not_inside_main(self):
-        # The original panel lived inside <main>, in the runs/models flow,
-        # and pushed that content down every time it was checked. The button
-        # belongs beside the other always-visible topbar controls; the
-        # dialog itself is inert (not part of layout) until opened.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        self.assertLess(result.index('id="health-check-btn"'), result.index('id="clock"'))
-
-    def test_idempotent_on_already_injected_html(self):
-        once = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        twice = ringer.inject_health_panel_into_ringside_html(once)
-        self.assertEqual(once, twice)
-
-    def test_missing_style_anchor_is_a_full_no_op_not_a_partial_injection(self):
-        # Checking only the clock/main/script anchors and firing independent
-        # .replace() calls would let a renamed CSS selector ship an unstyled
-        # button/dialog with the guard reporting nothing wrong.
-        broken = self._base_html().replace("    main {\n", "    main{\n")
-        result = ringer.inject_health_panel_into_ringside_html(broken)
-        self.assertEqual(result, broken)
-        self.assertNotIn('id="health-dialog"', result)
-
-    def test_missing_clock_anchor_is_a_full_no_op_not_a_partial_injection(self):
-        broken = self._base_html().replace('id="clock"', 'id="clock2"')
-        result = ringer.inject_health_panel_into_ringside_html(broken)
-        self.assertEqual(result, broken)
-        self.assertNotIn('id="health-dialog"', result)
-
-    def test_missing_main_anchor_is_a_full_no_op_not_a_partial_injection(self):
-        broken = self._base_html().replace("    <main>\n", "    <main >\n")
-        result = ringer.inject_health_panel_into_ringside_html(broken)
-        self.assertEqual(result, broken)
-        self.assertNotIn('id="health-dialog"', result)
-
-    def test_missing_script_anchor_is_a_full_no_op_not_a_partial_injection(self):
-        broken = self._base_html().replace("tickClock();", "")
-        result = ringer.inject_health_panel_into_ringside_html(broken)
-        self.assertEqual(result, broken)
-        self.assertNotIn('id="health-dialog"', result)
+    def test_escape_in_the_health_dialog_does_not_also_leave_the_view(self):
+        # The page's own Escape handler closes the log view and compact mode.
+        self.assertIn('$("health-dialog").open', ringside_source("ringside.js"))
 
     def test_renders_a_visual_distinction_for_partial_rows(self):
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        self.assertIn(".health-row-partial { opacity: .6; }", result)
-        self.assertIn('row.classList.add("health-row-partial")', result)
+        self.assertRegex(ringside_source("ringside.css"), r"\.health-row-partial \{\s+opacity: 0\.6;")
+        self.assertIn('data.partial ? "health-row-partial"', self.js)
 
     def test_every_dynamic_ticket_field_is_escaped_before_interpolation(self):
-        # Guards against the html() wrapper being dropped from any one field
+        # Guards against the esc() wrapper being dropped from any one field
         # - untested escaping was the review's top significant finding,
         # since this codebase's own rule is "worker output is untrusted
         # text" and evidence/fix text ultimately comes from the doctor.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
         for field in ("t.number", "t.severity", "t.kind", "t.evidence", "t.fix"):
-            self.assertIn(f"${{html({field})}}", result)
+            self.assertIn(f"${{esc({field})}}", self.js)
         # The error/empty/loading text all funnel through showRow(), which
-        # itself escapes via html(message) - not a per-callsite literal.
-        self.assertIn("${html(message)}", result)
-        self.assertIn("showRow(data.error)", result)
+        # itself escapes via esc(message) - not a per-callsite literal.
+        self.assertIn("${esc(message)}", self.js)
+        self.assertIn("showRow(data.error)", self.js)
 
     def test_a_failed_recheck_never_leaves_a_stale_verdict_on_screen(self):
         # Every branch of the click handler must write to tbody before
         # returning, including the catch - a re-check that throws (bad JSON,
         # a network error) must not leave the PREVIOUS successful verdict
         # displayed with no indication the refresh failed.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        handler_start = result.index("btn.addEventListener")
-        handler = result[handler_start:result.index("installHealthPanel();", handler_start)]
-        self.assertIn("} catch (err) {", handler)
-        self.assertIn("showRow(", handler[handler.index("catch (err)"):])
+        self.assertIn("showRow(", self.click[self.click.index("} catch (error) {") :])
 
     def test_unrecognized_response_shape_does_not_render_as_a_clean_bill_of_health(self):
         # A response that is neither {error: ...} nor {tickets: [...]} must
         # not fall through to an empty, error-free table - that reads as
         # "checked, nothing wrong" when the endpoint actually failed.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        self.assertIn("Array.isArray(data.tickets)", result)
-        self.assertIn("unrecognized response", result)
+        self.assertIn("Array.isArray(data?.tickets)", self.click)
+        self.assertIn("unrecognized response", self.click)
 
     def test_click_opens_the_dialog_as_a_modal(self):
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        handler_start = result.index("btn.addEventListener")
-        handler = result[handler_start:result.index("installHealthPanel();", handler_start)]
-        self.assertIn("openDialog()", handler)
-        self.assertIn("dialog.showModal", result)
+        self.assertIn("dialog.showModal()", self.click)
 
     def test_close_button_and_backdrop_click_both_close_the_dialog(self):
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        self.assertIn("closeBtn.addEventListener(\"click\", () => dialog.close())", result)
-        self.assertIn("if (event.target === dialog) dialog.close();", result)
+        self.assertIn("closeBtn.addEventListener(\"click\", () => dialog.close())", self.js)
+        self.assertIn("if (event.target === dialog) dialog.close();", self.js)
 
-    def test_injects_cleanly_into_the_real_ringside_html(self):
-        # Every test above runs against a synthetic fixture. The anchors
-        # this injector depends on are real strings in a real,
-        # independently-maintained file (dashboard/ringside.html) that other
-        # work can rename without ever touching this file - this is the one
-        # test that would actually catch that.
-        real_html = ringer.RINGSIDE_HTML_PATH.read_text(encoding="utf-8")
-        injected = ringer.inject_health_panel_into_ringside_html(real_html)
-        self.assertIn('id="health-dialog"', injected)
-        self.assertIn('id="health-check-btn"', injected)
-        self.assertIn("installHealthPanel();", injected)
+    def test_evidence_column_keeps_a_readable_width_and_the_dialog_scrolls(self):
+        # Without the min-width, overflow-wrap: anywhere lets the column shrink
+        # to about one word in a phone-width window.
+        css = ringside_source("ringside.css")
+        rule = re.search(r"#health-table td:nth-child\(4\) \{\s*min-width: (\d+)px;", css)
+        self.assertIsNotNone(rule, "the Evidence column has no min-width in ringside.css")
+        self.assertGreaterEqual(int(rule.group(1)), 160)
+        body = css[css.index(".health-dialog-body {") :]
+        self.assertIn("overflow-x: auto;", body[: body.index("}")])
 
     # --- pass-2 review fixes: static pins ------------------------------------
     # These pin the SHAPE of each fix (the literal that must exist / must not
@@ -2149,12 +2085,11 @@ class InjectHealthPanelTests(unittest.TestCase):
     def test_lock_contention_message_matches_the_servers_own_string_exactly(self):
         # The two literals (this one in JS, the other inside
         # read_open_engine_doctor_health's handler) are duplicated on purpose
-        # - there is no shared constant between Python and injected JS - so
+        # - there is no shared constant between Python and the page JS - so
         # nothing else catches one drifting from the other except a direct
         # comparison. Reword the server's message and this test is what fails.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        match = re.search(r'LOCK_CONTENTION_MESSAGE = "([^"]+)"', result)
-        self.assertIsNotNone(match, "could not find LOCK_CONTENTION_MESSAGE in the injected script")
+        match = re.search(r'LOCK_CONTENTION_MESSAGE = "([^"]+)"', self.js)
+        self.assertIsNotNone(match, "could not find LOCK_CONTENTION_MESSAGE in ringside.js")
         server_match = re.search(
             r'"error":\s*"(a health check is already in progress)"',
             ringer.__file__ and Path(ringer.__file__).read_text(encoding="utf-8"),
@@ -2168,19 +2103,9 @@ class InjectHealthPanelTests(unittest.TestCase):
         # executed the repro and got the identical error back, 1.5s later.
         # This does not need to know the exact server timeout, only that the
         # client's patience is not trivially shorter than it.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        match = re.search(r"LOCK_CONTENTION_MAX_WAIT_MS = (\d+)", result)
-        self.assertIsNotNone(match, "could not find LOCK_CONTENTION_MAX_WAIT_MS in the injected script")
+        match = re.search(r"LOCK_CONTENTION_MAX_WAIT_MS = (\d+)", self.js)
+        self.assertIsNotNone(match, "could not find LOCK_CONTENTION_MAX_WAIT_MS in ringside.js")
         self.assertGreaterEqual(int(match.group(1)), 60_000)
-
-    def test_falsy_engines_array_element_is_dropped_not_carried_through(self):
-        # `!e || !e.flagged` let a null/undefined array element survive into
-        # the render loop (since `!e` is true for it), which then read
-        # e.flagged/e.rate/e.engine on it unconditionally - a TypeError
-        # replacing a correct verdict on screen. `e && !e.flagged` drops it.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        self.assertIn("engines.filter(e => e && !e.flagged)", result)
-        self.assertNotIn("engines.filter(e => !e || !e.flagged)", result)
 
     def test_notification_signature_does_not_include_partial(self):
         # `partial` flaps independently of the underlying finding (a
@@ -2188,9 +2113,7 @@ class InjectHealthPanelTests(unittest.TestCase):
         # the de-dup signature re-notifies for the SAME finding every time it
         # flaps, which is the exact "don't re-notify on every poll" rule this
         # signature exists to enforce, broken by its own new field.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        handler_start = result.index("async function backgroundPoll")
-        handler = result[handler_start:result.index("notifySignature = signature;", handler_start)]
+        handler = self.poll[: self.poll.index("notifySignature = signature;")]
         sig_start = handler.index("const signature = JSON.stringify({")
         sig_block = handler[sig_start:handler.index("});", sig_start)]
         self.assertNotIn("partial", sig_block)
@@ -2203,10 +2126,8 @@ class InjectHealthPanelTests(unittest.TestCase):
         # window (up to the server's ~60s lock budget) where the badge is
         # simply absent, which reads as "checked, all clear" to anyone
         # loading the page during it.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        install_body = result[result.index("function installHealthPanel()"):result.index("installHealthPanel();")]
-        unknown_call = install_body.rindex("setBadgeUnknown();")
-        poll_call = install_body.index("backgroundPoll();")
+        unknown_call = self.js.rindex("setBadgeUnknown();")
+        poll_call = self.js.index("backgroundPoll();")
         self.assertLess(unknown_call, poll_call, "setBadgeUnknown() must run before the first backgroundPoll() call")
 
     def test_notification_permission_is_requested_from_the_click_handler_not_unconditionally(self):
@@ -2215,27 +2136,22 @@ class InjectHealthPanelTests(unittest.TestCase):
         # is part of what trains Chrome into auto-blocking a site that asks
         # without one. Moved to fire only inside the click handler, which IS
         # a real gesture.
-        result = ringer.inject_health_panel_into_ringside_html(self._base_html())
-        handler_start = result.index("btn.addEventListener")
-        handler = result[handler_start:result.index("installHealthPanel();", handler_start)]
-        self.assertIn("Notification.requestPermission()", handler)
-        # And NOT also fired a second, unconditional time between the click
-        # handler and the final backgroundPoll()/installHealthPanel() calls.
-        tail = result[result.index("backgroundPoll();", handler_start) - 400:result.index("installHealthPanel();", handler_start)]
-        self.assertNotIn("requestPermission", tail)
+        self.assertIn("Notification.requestPermission()", self.click)
+        # And NOT also fired a second, unconditional time outside it.
+        self.assertEqual(1, self.js.count("requestPermission("))
 
 
 class HealthPanelBehaviorTests(unittest.TestCase):
-    """Executes the injected health-panel script under Node against a
+    """Executes installHealthPanel() from ringside.js under Node against a
     stubbed DOM/fetch/Notification, rather than only pattern-matching its
-    source text - the InjectHealthPanelTests pins above catch a fix being
+    source text - the HealthPanelSourceTests pins above catch a fix being
     silently reverted, but pass-2 review found real logic bugs (a crash on a
     falsy engines-array element, a badge that read "clean" during the
     load-time poll's own in-flight window, a notification signature that
     re-fired on a field that flaps independently of the actual finding) that
     no amount of substring matching would have caught - only running the
     code did. Same node-execution pattern as
-    ArtifactStateNormalizationTests above."""
+    LanesPanelBrowserBehaviorTests above."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -2243,16 +2159,7 @@ class HealthPanelBehaviorTests(unittest.TestCase):
         if node is None:
             raise unittest.SkipTest("node not on PATH")
         cls.node = node
-        base_html = (
-            "<style>\n    main {\n    }\n</style>\n"
-            '<body>\n      <time id="clock" class="clock mono"></time>\n'
-            "    <main>\n    </main>\n"
-            "<script>\n    tickClock();\n</script>\n</body>"
-        )
-        injected = ringer.inject_health_panel_into_ringside_html(base_html)
-        start = injected.index("function installHealthPanel()")
-        end = injected.index("installHealthPanel();", start) + len("installHealthPanel();")
-        cls.panel_js = injected[start:end]
+        cls.panel_js = ringside_function("installHealthPanel")
 
     def run_harness(self, probe_js: str) -> dict:
         # A minimal DOM/fetch/Notification/timer stub, shared by every probe
@@ -2284,7 +2191,7 @@ class HealthPanelBehaviorTests(unittest.TestCase):
 
         let fetchQueue = [];
         let fetchCalls = 0;
-        global.fetch = async () => {{ fetchCalls++; const next = fetchQueue.shift(); return {{ json: async () => next }}; }};
+        global.fetch = async () => {{ fetchCalls++; const next = fetchQueue.shift(); return {{ ok: true, json: async () => next }}; }};
         let notifCount = 0;
         global.Notification = function (title, opts) {{ notifCount++; }};
         global.Notification.permission = "granted";
@@ -2344,10 +2251,70 @@ class HealthPanelBehaviorTests(unittest.TestCase):
           fetchQueue = [{ tickets: [], engines: [null, { engine: "x", flagged: false, rate: 90, ok: 9, recent: 10, span_hrs: 1, credit_dead: 0, advice: "" }], errors: [], partial: false }];
           await els["health-check-btn"]._listeners.click();
           const tbody = els["health-table-tbody"];
-          console.log(JSON.stringify({ tbodyHtml: tbody ? tbody.innerHTML : null }));
+          console.log(JSON.stringify({ tbodyHtml: tbody ? tbody.innerHTML : null, enginesHtml: els["health-engines-table-tbody"].innerHTML }));
         """)
         self.assertIn("no open findings", out["tbodyHtml"] or "")
         self.assertNotIn("Cannot read prop", out["tbodyHtml"] or "")
+        self.assertIn("<td>x</td>", out["enginesHtml"])
+
+    def test_flagged_engines_lead_and_are_highlighted_and_escaped(self):
+        out = self.run_harness("""
+          fetchQueue = [{ tickets: [], engines: [], errors: [], partial: false }];
+          installHealthPanel();
+          await new Promise(r => setImmediate(r));
+          const engine = (name, flagged) => ({ engine: name, flagged, rate: 50, ok: 1, recent: 2, span_hrs: 3, credit_dead: 4, advice: "<b>" });
+          fetchQueue = [{ tickets: [], engines: [engine("fine", false), engine("broken", true)], errors: [], partial: false }];
+          await els["health-check-btn"]._listeners.click();
+          console.log(JSON.stringify({ html: els["health-engines-table-tbody"].innerHTML, badge: els["health-badge"].textContent }));
+        """)
+        self.assertLess(out["html"].index("broken"), out["html"].index("fine"))
+        self.assertIn('class="health-row-flagged"><td>broken', out["html"])
+        self.assertIn("50% (1/2) [4 credit-dead excluded]", out["html"])
+        self.assertNotIn("<b>", out["html"])
+        self.assertEqual("1", out["badge"])
+
+    def test_a_failed_check_replaces_the_old_verdict_and_reads_unknown(self):
+        out = self.run_harness("""
+          fetchQueue = [{ tickets: [], engines: [], errors: [], partial: false }];
+          installHealthPanel();
+          await new Promise(r => setImmediate(r));
+          // A good check first, so there is an engine table for the failure to hide.
+          fetchQueue = [{ tickets: [], engines: [{ engine: "x", flagged: false, rate: 90, ok: 9, recent: 10, span_hrs: 1, credit_dead: 0, advice: "" }], errors: [], partial: false }];
+          await els["health-check-btn"]._listeners.click();
+          const enginesHiddenBefore = els["health-engines-table"].hidden;
+          fetchQueue = [{ error: "doctor <failed>" }];
+          await els["health-check-btn"]._listeners.click();
+          console.log(JSON.stringify({ html: els["health-table-tbody"].innerHTML, badge: els["health-badge"].textContent, enginesHiddenBefore, enginesHidden: els["health-engines-table"].hidden, headHidden: els["health-engines-head"].hidden }));
+        """)
+        self.assertFalse(out["enginesHiddenBefore"])
+        self.assertIn("doctor &lt;failed&gt;", out["html"])
+        self.assertEqual("?", out["badge"])
+        self.assertTrue(out["enginesHidden"])
+        self.assertTrue(out["headHidden"])
+
+    def test_a_failed_background_poll_resets_the_badge_to_unknown(self):
+        out = self.run_harness("""
+          const stuck = { tickets: [{ number: 9, severity: "stuck" }], engines: [], errors: [], partial: false };
+          const badge = byId("health-badge");
+          const seen = () => [badge.textContent, badge.classList.contains("is-unknown"), badge.classList.contains("is-visible")];
+          fetchQueue = [stuck];
+          installHealthPanel();
+          await new Promise(r => setImmediate(r));
+          const found = seen();
+          fetchQueue = [{ error: "doctor failed" }];
+          await intervalFn();
+          const errored = seen();
+          fetchQueue = [stuck];
+          await intervalFn();
+          const recovered = seen();
+          global.fetch = async () => { throw new Error("offline"); };
+          await intervalFn();
+          console.log(JSON.stringify({ found, errored, recovered, offline: seen() }));
+        """)
+        self.assertEqual(["1", False, True], out["found"])
+        self.assertEqual(["?", True, True], out["errored"])
+        self.assertEqual(["1", False, True], out["recovered"])
+        self.assertEqual(["?", True, True], out["offline"])
 
     def test_partial_true_with_zero_findings_reads_as_unknown_not_clean(self):
         out = self.run_harness("""
