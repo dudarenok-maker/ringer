@@ -191,6 +191,7 @@ class SendResponseBodyClientDisconnectTests(unittest.TestCase):
                     raise write_exc
 
             self.wfile = FakeWfile()
+            self.headers: dict[str, str] = {}
 
         def send_response(self, _status: HTTPStatus) -> None:
             pass

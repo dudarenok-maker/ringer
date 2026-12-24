@@ -777,6 +777,30 @@ class EngineConfig:
 
 
 @dataclass(frozen=True)
+class EngineBinDiagnostic:
+    engine: str
+    config_key: str
+    value: str
+    path_value: str | None
+    path_was_set: bool
+    default_search_path: str = field(default_factory=lambda: os.defpath)
+
+    @property
+    def searched_path_display(self) -> str:
+        if not self.path_was_set:
+            return f"<unset> (shutil default: {self.default_search_path!r})"
+        if self.path_value == "":
+            return "<empty>"
+        return repr(self.path_value)
+
+    def warning(self) -> str:
+        return (
+            f"ringer.py: warning: {self.config_key} = {self.value!r} is not resolvable; "
+            f"searched PATH: {self.searched_path_display}"
+        )
+
+
+@dataclass(frozen=True)
 class PostgresEvalConfig:
     env_file: Path
 
@@ -1077,6 +1101,8 @@ class AppConfig:
     artifact: ArtifactConfig
     steering: SteeringConfig = field(default_factory=SteeringConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
+    engine_bin_diagnostics: tuple[EngineBinDiagnostic, ...] = ()
+    reuse_open_tab: bool = True
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
@@ -1097,11 +1123,17 @@ class AppConfig:
         if dashboard_port_base <= 0:
             raise ValueError("dashboard_port_base must be positive")
         hud_port = load_hud_port(data.get("hud"))
+        reuse_open_tab = bool((data.get("hud") or {}).get("reuse_open_tab", True))
         identity_default = optional_string(data.get("identity_default"))
         hud_app_path = optional_path(data.get("hud_app_path"))
         allow_full_access = bool(data.get("allow_full_access", False))
         eval_config = load_eval_config(data.get("eval"), state_dir)
-        engines = load_engines(data.get("engines"))
+        raw_engines = data.get("engines")
+        engines = load_engines(raw_engines)
+        engine_bin_diagnostics = collect_engine_bin_diagnostics(
+            engines,
+            engine_names=configured_engine_names(raw_engines),
+        )
         artifact_config = load_artifact_config(data.get("artifact"), state_dir)
         update_config = load_update_config(data.get("update"))
         try:
@@ -1116,6 +1148,7 @@ class AppConfig:
             state_dir=state_dir,
             dashboard_port_base=dashboard_port_base,
             hud_port=hud_port,
+            reuse_open_tab=reuse_open_tab,
             hud_app_path=hud_app_path,
             allow_full_access=allow_full_access,
             eval=eval_config,
@@ -1123,6 +1156,7 @@ class AppConfig:
             artifact=artifact_config,
             steering=steering_config,
             update=update_config,
+            engine_bin_diagnostics=engine_bin_diagnostics,
         )
 
 
@@ -1602,6 +1636,63 @@ def load_hud_port(raw: Any) -> int:
     if port <= 0:
         raise ValueError("hud.port must be positive")
     return port
+
+
+def configured_engine_names(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, dict):
+        return ()
+    names: list[str] = []
+    for name in raw:
+        clean = str(name).strip()
+        if clean:
+            names.append(clean)
+    return tuple(names)
+
+
+def has_path_separator(value: str) -> bool:
+    separators = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    return any(sep in value for sep in separators)
+
+
+def collect_engine_bin_diagnostics(
+    engines: dict[str, EngineConfig],
+    *,
+    engine_names: Iterable[str] | None = None,
+    path_value: str | None = None,
+    path_was_set: bool | None = None,
+) -> tuple[EngineBinDiagnostic, ...]:
+    if path_was_set is None:
+        path_was_set = "PATH" in os.environ
+    if path_value is None and path_was_set:
+        path_value = os.environ.get("PATH", "")
+    search_path = path_value if path_was_set else os.defpath
+    names = tuple(engine_names) if engine_names is not None else tuple(engines)
+
+    diagnostics: list[EngineBinDiagnostic] = []
+    for name in names:
+        engine = engines.get(name)
+        if engine is None:
+            continue
+        bin_value = engine.bin
+        if has_path_separator(bin_value):
+            continue
+        if shutil.which(bin_value, path=search_path) is not None:
+            continue
+        diagnostics.append(
+            EngineBinDiagnostic(
+                engine=name,
+                config_key=f"engines.{name}.bin",
+                value=bin_value,
+                path_value=path_value,
+                path_was_set=path_was_set,
+            )
+        )
+    return tuple(diagnostics)
+
+
+def print_engine_bin_diagnostics(config: AppConfig) -> None:
+    for diagnostic in config.engine_bin_diagnostics:
+        print(diagnostic.warning(), file=sys.stderr)
 
 
 def load_engines(raw: Any) -> dict[str, EngineConfig]:
@@ -5194,258 +5285,6 @@ def artifact_content_type(path: Path) -> str:
     return "application/octet-stream"
 
 
-def inject_lanes_panel_into_ringside_html(html: str) -> str:
-    # Idempotent, same guard shape as the models injector below: safe to call
-    # on html that already carries the panel (e.g. a second injector run).
-    # ALL THREE anchors are checked before touching anything - checking only
-    # one and then blindly firing three independent .replace() calls let a
-    # renamed CSS selector or bootstrap call silently ship an unstyled or
-    # inert (no installLanesPanel(), so the panel stays empty and
-    # :empty-hidden forever) page with the guard reporting nothing wrong.
-    # This way a broken anchor is a clean, detectable no-op on ALL three
-    # pieces, never a partial injection.
-    main_style_anchor = "    main {\n"
-    main_open_anchor = "    <main>\n"
-    script_anchor = "    tickClock();\n"
-    if (
-        'id="lanes-panel"' in html
-        or main_style_anchor not in html
-        or main_open_anchor not in html
-        or script_anchor not in html
-    ):
-        return html
-    panel = """      <section id="lanes-panel" class="lanes-panel mono" aria-label="Open Engine lanes" hidden></section>
-"""
-    style = """
-    .lanes-panel {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      padding: 10px clamp(12px, 2vw, 22px);
-      border-bottom: 1px solid var(--hairline);
-    }
-    .lanes-panel:empty { display: none; }
-    .lanes-panel.lanes-stale { opacity: 0.55; }
-    .lanes-stale-note { font-size: 11px; color: var(--fail); }
-    .queue-paused-banner {
-      flex-basis: 100%;
-      text-align: center;
-      font-size: 12px;
-      padding: 4px 9px;
-      border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--hairline));
-      border-radius: 6px;
-      color: var(--accent);
-    }
-    .queue-paused-banner.queue-paused-warn {
-      border-color: color-mix(in srgb, var(--fail) 48%, var(--hairline));
-      color: var(--fail);
-    }
-    .lane-chip {
-      display: inline-flex;
-      align-items: baseline;
-      gap: 6px;
-      padding: 4px 9px;
-      border: 1px solid var(--hairline);
-      border-radius: 999px;
-      font-size: 12px;
-    }
-    .lane-chip .lane-engine { font-weight: 700; color: var(--ink); }
-    .lane-chip .lane-detail { color: var(--muted); }
-    .lane-chip.state-running { border-color: color-mix(in srgb, var(--pass) 48%, var(--hairline)); }
-    .lane-chip.state-running .lane-detail { color: var(--pass); }
-    .lane-chip.state-paused { border-color: color-mix(in srgb, var(--accent) 48%, var(--hairline)); }
-    .lane-chip.state-paused .lane-detail { color: var(--accent); }
-    .lane-chip.state-failing,
-    .lane-chip.state-stuck { border-color: color-mix(in srgb, var(--fail) 48%, var(--hairline)); }
-    .lane-chip.state-failing .lane-detail,
-    .lane-chip.state-stuck .lane-detail { color: var(--fail); }
-    .lane-chip.state-unknown { border-color: var(--hairline); }
-"""
-    script = r"""
-    function installLanesPanel() {
-      const LANES_REFRESH_MS = 15000;
-      // A snapshot older than this reads as stale rather than live - the
-      // producer (oe-lane-status.ps1) refreshes roughly every 5 minutes even
-      // mid-run, so anything past ~3x that means the writer has stopped
-      // (e.g. oe-tick.ps1 died), which is exactly the case this panel exists
-      // to surface and was otherwise showing as confidently, silently wrong.
-      const STALE_AFTER_MS = 15 * 60 * 1000;
-      const KNOWN_STATES = new Set(["running", "stuck", "paused", "failing", "idle"]);
-      const panel = document.getElementById("lanes-panel");
-      if (!panel) return;
-      let lastGoodHtml = "";
-
-      function html(value) {
-        return String(value ?? "")
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;")
-          .replace(/'/g, "&#39;");
-      }
-
-      function safeState(lane) {
-        const state = String(lane?.state ?? "");
-        return KNOWN_STATES.has(state) ? state : "unknown";
-      }
-
-      function numberOrZero(value) {
-        const n = Number(value);
-        return Number.isFinite(n) ? n : 0;
-      }
-
-      // A short label per state, plus a longer one for the tooltip - the chip
-      // itself must stay scannable at a glance, the "why" is a hover away.
-      // Every field is defensively coerced: a malformed or partial row must
-      // degrade to a legible "unknown"/blank rather than throwing and taking
-      // the whole render down with it (a single bad row used to freeze every
-      // OTHER lane's chip on its last-known value, forever).
-      // "Mon D, HH:MM" in the viewer's local time. A bare time is ambiguous the
-      // moment a park outlasts today - cline-glm and cline-muse-local both
-      // routinely park multiple days out. "Mon 22" over MM/DD or DD/MM: both of
-      // those are genuinely ambiguous depending on the viewer's own locale
-      // conventions, a three-letter month name never is.
-      function localStamp(d) {
-        const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        const hh = String(d.getHours()).padStart(2, "0");
-        const mm = String(d.getMinutes()).padStart(2, "0");
-        return `${MONTHS[d.getMonth()] ?? "?"} ${d.getDate()}, ${hh}:${mm}`;
-      }
-
-      function laneDetail(lane) {
-        switch (safeState(lane)) {
-          case "running": return `running ${numberOrZero(lane.running_minutes)}m`;
-          case "stuck": return `stuck, running ${numberOrZero(lane.running_minutes)}m`;
-          case "paused": {
-            const until = typeof lane.paused_until === "string" ? lane.paused_until : "";
-            const untilMs = Date.parse(until);
-            // Local, not UTC - oe-lane-status.ps1 emits paused_until as a UTC
-            // ISO timestamp, and the chip used to slice its "HH:MM" digits out
-            // verbatim and label them "Z". Correct, but useless at a glance
-            // for a viewer who has to mentally re-add their own UTC offset.
-            if (!Number.isFinite(untilMs)) return "paused";
-            return `paused til ${localStamp(new Date(untilMs))}`;
-          }
-          case "failing": return `failing ${numberOrZero(lane.ok)}/${numberOrZero(lane.recent)}`;
-          case "idle": return "idle";
-          default: return "unknown";
-        }
-      }
-
-      function laneTitle(lane) {
-        const parts = [`state: ${html(safeState(lane))}`];
-        if (lane?.recent) parts.push(`${numberOrZero(lane.ok)}/${numberOrZero(lane.recent)} produced a result over ${numberOrZero(lane.span_hours)}h`);
-        if (lane?.credit_dead) parts.push(`${numberOrZero(lane.credit_dead)} credit-dead launch(es) excluded`);
-        if (typeof lane?.paused_until === "string" && lane.paused_until) parts.push(`parked until ${lane.paused_until}`);
-        return parts.join(" - ");
-      }
-
-      // One malformed entry (null, missing fields, wrong types) must degrade
-      // to a single "unknown" chip for that engine, never crash the whole
-      // render - reproduced: an unguarded lanes.map() over one bad row threw
-      // before innerHTML was ever assigned, so every chip froze on its
-      // previous, increasingly stale value with no visible error anywhere.
-      function chipFor(lane) {
-        if (!lane || typeof lane !== "object") {
-          return '<span class="lane-chip state-unknown"><span class="lane-engine">?</span><span class="lane-detail">unknown</span></span>';
-        }
-        const engine = typeof lane.engine === "string" && lane.engine ? lane.engine : "?";
-        try {
-          return `
-            <span class="lane-chip state-${html(safeState(lane))}" title="${html(laneTitle(lane))}">
-              <span class="lane-engine">${html(engine)}</span>
-              <span class="lane-detail">${html(laneDetail(lane))}</span>
-            </span>
-          `;
-        } catch (error) {
-          return `<span class="lane-chip state-unknown"><span class="lane-engine">${html(engine)}</span><span class="lane-detail">unknown</span></span>`;
-        }
-      }
-
-      function staleNote(payload) {
-        const generated = Date.parse(payload?.generated_utc ?? "");
-        if (!Number.isFinite(generated)) return null;
-        const ageMs = Date.now() - generated;
-        if (ageMs < STALE_AFTER_MS) return null;
-        const ageMin = Math.round(ageMs / 60000);
-        return `stale - last updated ${ageMin}m ago`;
-      }
-
-      // An Open Engine queue pause (oe pause) is the whole queue, not one
-      // lane, so it reads as a full-width banner above the chips. null / absent
-      // (an older producer) renders nothing. Warns once the pause has outlived
-      // a day - a forgotten pause is the failure this exists to surface - or
-      // when the flag file itself is unreadable (still paused, fail closed).
-      const QUEUE_PAUSED_WARN_MINUTES = 1440;
-      function queuePausedBanner(payload) {
-        const qp = payload?.queue_paused;
-        if (!qp || typeof qp !== "object") return "";
-        // age_minutes is stamped by the producer, so it freezes the moment the
-        // producer stops; paused_at against the wall clock keeps ageing.
-        let age = Number(qp.age_minutes);
-        const pausedMs = Date.parse(typeof qp.paused_at === "string" ? qp.paused_at : "");
-        if (Number.isFinite(pausedMs)) {
-          const wallAge = (Date.now() - pausedMs) / 60000;
-          age = Number.isFinite(age) ? Math.max(age, wallAge) : wallAge;
-        }
-        const warn = qp.corrupt === true || (Number.isFinite(age) && age >= QUEUE_PAUSED_WARN_MINUTES);
-        let text;
-        if (qp.corrupt === true) {
-          text = "Queue paused · flag unreadable · oe resume clears it";
-        } else {
-          const d = new Date(Date.parse(typeof qp.paused_at === "string" ? qp.paused_at : ""));
-          const since = Number.isFinite(d.getTime()) ? localStamp(d) : "unknown time";
-          const reason = typeof qp.reason === "string" && qp.reason.trim() ? qp.reason.trim() : "no reason given";
-          text = `Queue paused · since ${since} · ${reason} · oe resume to restart`;
-        }
-        return `<div class="queue-paused-banner${warn ? " queue-paused-warn" : ""}" role="status">${html(text)}</div>`;
-      }
-
-      function render(payload) {
-        const lanes = Array.isArray(payload?.lanes) ? payload.lanes : [];
-        const bannerHtml = queuePausedBanner(payload);
-        if (!lanes.length && !bannerHtml) {
-          panel.hidden = true;
-          panel.classList.remove("lanes-stale");
-          panel.innerHTML = "";
-          lastGoodHtml = "";
-          return;
-        }
-        const note = staleNote(payload);
-        panel.classList.toggle("lanes-stale", Boolean(note));
-        const chipsHtml = lanes.map(chipFor).join("");
-        const noteHtml = note ? `<span class="lanes-stale-note">${html(note)}</span>` : "";
-        panel.innerHTML = bannerHtml + chipsHtml + noteHtml;
-        panel.hidden = false;
-        lastGoodHtml = panel.innerHTML;
-      }
-
-      async function fetchLanes() {
-        try {
-          const response = await fetch("/api/lanes", {cache: "no-store"});
-          render(await response.json());
-        } catch (error) {
-          // A FETCH failure (network/parse) leaves the last-known chips on
-          // screen, same as before - but render() itself can no longer throw
-          // (chipFor() catches per-row), so this branch is reserved for
-          // fetch()/response.json() failing outright, not a bad payload.
-          void lastGoodHtml;
-        }
-      }
-
-      fetchLanes();
-      setInterval(fetchLanes, LANES_REFRESH_MS);
-    }
-
-"""
-    html = html.replace(main_style_anchor, style + main_style_anchor, 1)
-    html = html.replace(main_open_anchor, main_open_anchor + panel, 1)
-    html = html.replace(script_anchor, script + "    installLanesPanel();\n" + script_anchor, 1)
-    return html
-
-
 def inject_models_tab_into_ringside_html(html: str) -> str:
     if 'id="models-panel"' in html or 'id="artifacts-panel"' not in html:
         return html
@@ -5783,446 +5622,6 @@ def inject_models_tab_into_ringside_html(html: str) -> str:
     return html
 
 
-def inject_health_panel_into_ringside_html(html: str) -> str:
-    # The button lives in the topbar (a global, always-visible action, same
-    # tier as the clock), and results render into a native <dialog> rather
-    # than an always-in-flow section - the original inline section sat at
-    # the top of <main> with no design-system framing (no card, no border,
-    # default browser table styling) and pushed the runs/models panels down
-    # every time it was checked, which read as a stray debug widget rather
-    # than a deliberate control.
-    style_anchor = "    main {\n"
-    clock_anchor = '      <time id="clock" class="clock mono"></time>\n'
-    main_open_anchor = "    <main>\n"
-    script_anchor = "    tickClock();\n"
-    if (
-        'id="health-dialog"' in html
-        or style_anchor not in html
-        or clock_anchor not in html
-        or main_open_anchor not in html
-        or script_anchor not in html
-    ):
-        return html
-    style = """
-    .health-check-btn {
-      flex: 0 0 auto;
-      padding: 6px 12px;
-      border: 1px solid var(--hairline);
-      border-radius: 7px;
-      background: var(--surface);
-      color: var(--ink);
-      font-size: 12px;
-      cursor: pointer;
-    }
-    .health-check-btn:hover { border-color: var(--accent); }
-    .health-check-btn:disabled { opacity: .6; cursor: default; }
-    dialog#health-dialog {
-      width: min(720px, 92vw);
-      max-height: 80vh;
-      padding: 0;
-      border: 1px solid var(--hairline);
-      border-radius: 10px;
-      background: var(--surface);
-      color: var(--ink);
-    }
-    dialog#health-dialog::backdrop { background: rgba(0, 0, 0, .55); }
-    .health-dialog-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 14px 16px;
-      border-bottom: 1px solid var(--hairline);
-    }
-    .health-dialog-head h2 {
-      margin: 0;
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: .08em;
-      text-transform: uppercase;
-      color: var(--muted);
-    }
-    .health-dialog-close {
-      appearance: none;
-      border: 0;
-      background: transparent;
-      color: var(--muted);
-      font-size: 18px;
-      line-height: 1;
-      padding: 4px 8px;
-      border-radius: 6px;
-      cursor: pointer;
-    }
-    .health-dialog-close:hover { color: var(--ink); background: var(--ground); }
-    #health-dialog-body { padding: 6px 16px 16px; overflow: auto; max-height: calc(80vh - 53px); }
-    .health-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    .health-table th,
-    .health-table td {
-      padding: 9px 8px;
-      border-bottom: 1px solid var(--hairline);
-      text-align: left;
-      vertical-align: top;
-    }
-    .health-table th {
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: .06em;
-      text-transform: uppercase;
-    }
-    .health-row-partial { opacity: .6; }
-    .health-empty { color: var(--muted); font-size: 13px; padding: 16px 0; }
-    .health-check-btn { position: relative; }
-    .health-badge {
-      display: none;
-      margin-left: 6px;
-      padding: 1px 6px;
-      border-radius: 8px;
-      font-size: 11px;
-      font-weight: 700;
-      background: var(--fail, #c0392b);
-      color: #fff;
-    }
-    .health-badge.is-visible { display: inline-block; }
-    /* UNKNOWN is distinct from a red count - a "?" the operator has to
-       investigate is a different signal from "N findings", and both must be
-       distinct from the badge being hidden (a genuinely clean check). */
-    .health-badge.is-unknown { background: var(--muted, #6b7280); }
-    .health-subhead {
-      margin: 18px 0 4px;
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: .06em;
-      text-transform: uppercase;
-      color: var(--muted);
-    }
-    /* A row worth acting on must stand out, not fade - .health-row-partial's
-       opacity: .6 is right for "this data is incomplete" (the tickets table)
-       but backwards for "this engine is failing" (the engines table), which
-       is exactly what review found: the urgent rows rendered faintest. */
-    .health-row-flagged { color: var(--fail, #c0392b); font-weight: 700; }
-"""
-    button = """      <button id="health-check-btn" type="button" class="health-check-btn mono">Check Health<span id="health-badge" class="health-badge mono"></span></button>
-"""
-    dialog = """      <dialog id="health-dialog" class="mono" aria-label="Open Engine health">
-        <div class="health-dialog-head">
-          <h2>Open Engine health</h2>
-          <button id="health-dialog-close" type="button" class="health-dialog-close" aria-label="Close">&times;</button>
-        </div>
-        <div id="health-dialog-body">
-          <table id="health-table" class="health-table" hidden>
-            <thead><tr><th>#</th><th>Severity</th><th>Kind</th><th>Evidence</th><th>Fix</th></tr></thead>
-            <tbody></tbody>
-          </table>
-          <div id="health-engines-head" class="health-subhead" hidden>Engines</div>
-          <table id="health-engines-table" class="health-table" hidden>
-            <thead><tr><th>Engine</th><th>Rate</th><th>Window</th><th>Note</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </dialog>
-"""
-    script = r"""
-    function installHealthPanel() {
-      const btn = document.getElementById("health-check-btn");
-      const badge = document.getElementById("health-badge");
-      const dialog = document.getElementById("health-dialog");
-      const closeBtn = document.getElementById("health-dialog-close");
-      const table = document.getElementById("health-table");
-      const tbody = table ? table.querySelector("tbody") : null;
-      const engHead = document.getElementById("health-engines-head");
-      const engTable = document.getElementById("health-engines-table");
-      const engBody = engTable ? engTable.querySelector("tbody") : null;
-      if (!btn || !dialog || !closeBtn || !table || !tbody) return;
-
-      function html(value) {
-        return String(value ?? "")
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;")
-          .replace(/'/g, "&#39;");
-      }
-
-      function showRow(message) {
-        table.hidden = false;
-        tbody.innerHTML = `<tr><td colspan="5" class="health-empty">${html(message)}</td></tr>`;
-        // A message row (checking/error/empty) replaces the tickets table's
-        // content, so any engines table left over from a PREVIOUS successful
-        // check must not keep showing stale data underneath it.
-        if (engHead) engHead.hidden = true;
-        if (engTable) engTable.hidden = true;
-      }
-
-      function openDialog() {
-        if (typeof dialog.showModal === "function") dialog.showModal();
-        else dialog.setAttribute("open", "");
-      }
-
-      function renderEngines(engines) {
-        if (!engHead || !engTable || !engBody) return;
-        if (!Array.isArray(engines) || !engines.length) {
-          engHead.hidden = true;
-          engTable.hidden = true;
-          return;
-        }
-        const flagged = engines.filter(e => e && e.flagged);
-        engBody.innerHTML = "";
-        // Flagged engines first - that is the part worth seeing without
-        // scrolling past every healthy/parked row. `e && !e.flagged`, NOT
-        // `!e || !e.flagged` - the latter let a falsy (null/undefined) array
-        // element survive into `ordered` (since `!e` is true for it), and
-        // the loop below reads e.flagged/e.rate/e.engine unconditionally -
-        // review reproduced this as a raw TypeError replacing a correct
-        // verdict on screen.
-        const ordered = flagged.concat(engines.filter(e => e && !e.flagged));
-        for (const e of ordered) {
-          const row = document.createElement("tr");
-          // FLAGGED, not health-row-partial - that class means "incomplete
-          // data" elsewhere on this page and fades the row; a flagged engine
-          // is the opposite of incomplete, it is the finding.
-          if (e.flagged) row.classList.add("health-row-flagged");
-          let rate = e.rate === null || e.rate === undefined ? "no scored runs" : `${e.rate}% (${e.ok}/${e.recent})`;
-          // credit_dead is why a low OK/RECENT ratio is honest rather than
-          // misleading (a credit-parked engine's dead launches are excluded
-          // from the ratio already) - dropping it here would silently
-          // reintroduce the exact distortion oe-doctor.ps1's own text report
-          // exists to avoid.
-          if (e.credit_dead) rate += ` [${e.credit_dead} credit-dead excluded]`;
-          row.innerHTML = [
-            `<td>${html(e.engine)}</td>`,
-            `<td>${html(rate)}</td>`,
-            `<td>${html(e.span_hrs)}h</td>`,
-            `<td>${html(e.advice)}</td>`,
-          ].join("");
-          engBody.appendChild(row);
-        }
-        engHead.hidden = false;
-        engTable.hidden = false;
-      }
-
-      // BADGE, SHARED BY THE CLICK HANDLER AND THE BACKGROUND POLL BELOW.
-      // Reflects the last successful check regardless of whether the dialog
-      // is open - this is the "visible without an extra click" part.
-      //
-      // THREE STATES, NOT TWO. A hidden badge must mean "checked, genuinely
-      // clean" - never "never checked" or "the last check failed". Review
-      // caught this: every non-success path used to return before touching
-      // the badge at all, so a health system that had never run once looked
-      // identical to one reporting all-clear. setBadgeUnknown() is the third
-      // state and every early-return path below now calls it.
-      function setBadgeUnknown() {
-        if (!badge) return;
-        badge.textContent = "?";
-        badge.classList.add("is-visible", "is-unknown");
-      }
-
-      function updateBadge(tickets, engines, partial) {
-        const flagged = Array.isArray(engines) ? engines.filter(e => e && e.flagged) : [];
-        const count = (Array.isArray(tickets) ? tickets.length : 0) + flagged.length;
-        if (badge) {
-          badge.classList.remove("is-unknown");
-          if (count > 0) {
-            // A "+" marks a PARTIAL enumeration (oe-doctor.ps1 hit an error
-            // reading part of the board) as an incomplete count, not a
-            // complete one - dropping `partial` here read as "definitely N",
-            // which is exactly the false confidence the tickets table's own
-            // health-row-partial styling exists to avoid one level up.
-            badge.textContent = partial ? `${count}+` : String(count);
-            badge.classList.add("is-visible");
-          } else if (partial) {
-            // ZERO FOUND ON AN INCOMPLETE SCAN IS NOT THE SAME CLAIM AS ZERO
-            // FOUND ON A COMPLETE ONE - review caught that `partial` only
-            // reached the badge inside the count > 0 branch, so a scan that
-            // errored out having found nothing YET still rendered as a
-            // hidden, all-clear badge. Reuse the unknown state rather than
-            // inventing a fourth one: both mean "cannot vouch for zero".
-            setBadgeUnknown();
-          } else {
-            badge.classList.remove("is-visible");
-          }
-        }
-        return flagged;
-      }
-
-      closeBtn.addEventListener("click", () => dialog.close());
-      // Click on the backdrop (the dialog element itself, outside its
-      // padding box) closes it - the visible card sits inside, so a click
-      // that lands on `dialog` and not a descendant is always the backdrop.
-      dialog.addEventListener("click", event => {
-        if (event.target === dialog) dialog.close();
-      });
-
-      // THE SERVER ANSWERS AT MOST ONE CHECK AT A TIME (see /api/oe-health's
-      // own lock, which the server holds for up to a 60s budget around the
-      // doctor subprocess it spawns) - "a health check is already in
-      // progress" is a transient collision with the background poll below,
-      // not a real failure, and review caught that showing it as a terminal
-      // error strands an operator who clicked at the wrong instant with no
-      // way to see the check they actually wanted.
-      //
-      // POLLED FOR UP TO ~65s, NOT A SINGLE SHORT RETRY. A prior version
-      // waited 1.5s once - review executed the actual repro and found the
-      // lock routinely outlives that by 40x, so the "retry" just added 1.5s
-      // of latency in front of the identical unhelpful error. The cap here
-      // is deliberately a little past the server's own 60s budget: long
-      // enough to outlast a genuine in-flight check, short enough that a
-      // second, independently-stuck collision still surfaces as an error
-      // rather than hanging the dialog forever.
-      const LOCK_CONTENTION_MESSAGE = "a health check is already in progress";
-      const LOCK_CONTENTION_MAX_WAIT_MS = 65000;
-      const LOCK_CONTENTION_POLL_MS = 3000;
-      function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        showRow("checking...");
-        openDialog();
-        // GESTURE-TRIGGERED, ON THE FIRST CLICK ONLY - a click is a real
-        // user gesture, which Firefox requires before it will even ask; an
-        // unconditional call at page load (the prior version) either does
-        // nothing there or reads as an unprompted request, which is part of
-        // what trains Chrome to auto-block the origin's notifications
-        // entirely. Still guarded on Notification.permission === "default"
-        // so this fires at most once regardless of how many times the
-        // button is clicked.
-        try {
-          if (typeof Notification !== "undefined" && Notification.permission === "default") {
-            Notification.requestPermission().catch(() => {});
-          }
-        } catch (err) { /* Notification support is a courtesy, never fatal */ }
-        try {
-          let res = await fetch("/api/oe-health");
-          let data = await res.json();
-          let waitedMs = 0;
-          while (data && typeof data === "object" && data.error === LOCK_CONTENTION_MESSAGE
-                 && waitedMs < LOCK_CONTENTION_MAX_WAIT_MS) {
-            showRow(`a check is already running - waiting... (${Math.round(waitedMs / 1000)}s)`);
-            await sleep(LOCK_CONTENTION_POLL_MS);
-            waitedMs += LOCK_CONTENTION_POLL_MS;
-            res = await fetch("/api/oe-health");
-            data = await res.json();
-          }
-          // Every branch below writes SOMETHING to tbody before returning -
-          // a failed re-check must never leave the PREVIOUS verdict on
-          // screen with no indication the refresh didn't happen.
-          if (data && typeof data === "object" && data.error) {
-            showRow(data.error);
-            setBadgeUnknown();
-          } else if (data && Array.isArray(data.tickets)) {
-            updateBadge(data.tickets, data.engines, data.partial);
-            if (!data.tickets.length) {
-              showRow("no open findings");
-            } else {
-              tbody.innerHTML = "";
-              for (const t of data.tickets) {
-                const row = document.createElement("tr");
-                if (data.partial) row.classList.add("health-row-partial");
-                row.innerHTML = [
-                  `<td>#${html(t.number)}</td>`,
-                  `<td>${html(t.severity)}</td>`,
-                  `<td>${html(t.kind)}</td>`,
-                  `<td>${html(t.evidence)}</td>`,
-                  `<td>${html(t.fix)}</td>`,
-                ].join("");
-                tbody.appendChild(row);
-              }
-              table.hidden = false;
-            }
-            renderEngines(data.engines);
-          } else {
-            showRow("unrecognized response from /api/oe-health");
-            setBadgeUnknown();
-          }
-        } catch (err) {
-          showRow(String(err && err.message || err));
-          setBadgeUnknown();
-        } finally {
-          btn.disabled = false;
-        }
-      });
-
-      // BACKGROUND POLL, SEPARATE FROM THE CLICK HANDLER ABOVE. A silent poll
-      // must never open the dialog or touch its content - only the badge -
-      // so it cannot interrupt whatever the operator is doing or clobber a
-      // verdict currently on screen from a deliberate check.
-      let notifySignature = null;
-      async function backgroundPoll() {
-        let data;
-        try {
-          const res = await fetch("/api/oe-health");
-          data = await res.json();
-        } catch (err) {
-          setBadgeUnknown();
-          return;
-        }
-        // EVERY EARLY RETURN BELOW MARKS THE BADGE UNKNOWN FIRST - this is
-        // the blocking finding from review: a silent poll that hits an
-        // error, a lock-contention response, or a shape it does not
-        // recognise used to just return, leaving the badge exactly as it
-        // was (hidden, on first load) - indistinguishable from "checked,
-        // nothing wrong". A "?" is the honest state for "could not tell".
-        if (!data || typeof data !== "object" || data.error) { setBadgeUnknown(); return; }
-        if (!Array.isArray(data.tickets)) { setBadgeUnknown(); return; }
-        const flagged = updateBadge(data.tickets, data.engines, data.partial);
-
-        // A DESKTOP NOTIFICATION ONLY ON A NEW/CHANGED SIGNATURE, never on
-        // every poll - the box already has its own OS-level watchdog for
-        // this; this is a courtesy for whoever has the tab open, and firing
-        // it every 5 minutes for an already-known problem would just teach
-        // the operator to ignore it.
-        //
-        // IDENTITY IS TICKETS + ENGINES ONLY - `partial` is NOT part of the
-        // signature. It flaps independently of the underlying finding (a
-        // transient `gh` API error on one poll, gone on the next) while the
-        // actual stuck tickets stay constant - review executed exactly that
-        // sequence and got 3 toasts for one finding when `partial` was
-        // folded into the identity. `partial` still reaches the human via
-        // the notification body text below, just not the de-dup key.
-        const signature = JSON.stringify({
-          t: data.tickets.map(t => t.number).sort(),
-          e: flagged.map(e => e.engine).sort(),
-        });
-        const count = data.tickets.length + flagged.length;
-        if (notifySignature !== null && signature !== notifySignature && count > 0
-            && typeof Notification !== "undefined" && Notification.permission === "granted") {
-          try {
-            const partialNote = data.partial ? " (partial - some findings may be missing)" : "";
-            new Notification("Open Engine needs a look", {
-              body: `${data.tickets.length} stuck ticket(s), ${flagged.length} flagged engine(s)${partialNote}`,
-            });
-          } catch (err) { /* notifications are a courtesy, never fatal */ }
-        }
-        notifySignature = signature;
-      }
-
-      // Notification permission is requested from the click handler above
-      // (a real user gesture), not here - see its own comment for why an
-      // unconditional request at install time is wrong on more than one
-      // browser, not just the pre-16-Safari throw the try/catch there still
-      // guards against defensively.
-
-      // THE BADGE STARTS "UNKNOWN", NOT HIDDEN. backgroundPoll() below is
-      // async and the server can hold its single-check lock for up to a 60s
-      // budget (see the click handler's own comment on that same lock) -
-      // review found that every page load had a multi-second-to-60s window
-      // where the badge affirmed "all clear" having checked nothing yet.
-      // setBadgeUnknown() here makes that window honestly say "checking",
-      // and backgroundPoll() overwrites it the moment the first check
-      // actually resolves, success or failure either way.
-      setBadgeUnknown();
-      backgroundPoll();
-      setInterval(backgroundPoll, 5 * 60 * 1000);
-    }
-    installHealthPanel();
-"""
-    html_out = html.replace(style_anchor, style + style_anchor, 1)
-    html_out = html_out.replace(clock_anchor, button + clock_anchor, 1)
-    html_out = html_out.replace(main_open_anchor, main_open_anchor + dialog, 1)
-    html_out = html_out.replace(script_anchor, script_anchor + script, 1)
-    return html_out
-
-
 _OE_HEALTH_LOCK = threading.Lock()
 
 
@@ -6278,8 +5677,6 @@ def read_ringside_html() -> str:
     try:
         html = RINGSIDE_HTML_PATH.read_text(encoding="utf-8")
         html = inject_models_tab_into_ringside_html(html)
-        html = inject_lanes_panel_into_ringside_html(html)
-        html = inject_health_panel_into_ringside_html(html)
         return html
     except OSError:
         return """<!doctype html>
@@ -6301,6 +5698,11 @@ def send_response_body(
     try:
         handler.send_response(status)
         handler.send_header("Content-Type", content_type)
+        # The native webview reads only this local HUD. Never expose it to arbitrary sites.
+        origin = handler.headers.get("Origin", "")
+        if origin in {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}:
+            handler.send_header("Access-Control-Allow-Origin", origin)
+            handler.send_header("Vary", "Origin")
         if no_store:
             handler.send_header("Cache-Control", "no-store")
         handler.send_header("Content-Length", str(len(body)))
@@ -6506,6 +5908,7 @@ class PersistentHudServer:
         self.model_db_path: Path | None = None
         self.model_notes_path: Path | None = None
         self.update_status: dict[str, Any] | None = None
+        self.last_viewer_ping: float | None = None
 
     def start(self) -> int:
         state_dir = self.state_dir
@@ -6516,6 +5919,16 @@ class PersistentHudServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 path = urllib.parse.urlparse(self.path).path
+                if path == "/api/viewer-ping":
+                    server_ref.last_viewer_ping = time.monotonic()
+                    send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
+                    return
+                if path == "/api/viewer-status":
+                    last_ping = server_ref.last_viewer_ping
+                    send_json_response(self, {
+                        "seconds_since_viewer": None if last_ping is None else time.monotonic() - last_ping,
+                    })
+                    return
                 if path == "/":
                     body = read_ringside_html().encode("utf-8")
                     send_response_body(
@@ -6524,6 +5937,23 @@ class PersistentHudServer:
                         body,
                         content_type="text/html; charset=utf-8",
                     )
+                    return
+                frontend_assets = {
+                    "/ringside.css": (RINGSIDE_HTML_PATH.with_name("ringside.css"), "text/css; charset=utf-8"),
+                    "/ringside.js": (RINGSIDE_HTML_PATH.with_name("ringside.js"), "text/javascript; charset=utf-8"),
+                    "/hud.js": (Path(__file__).resolve().parent / "hud" / "frontend" / "hud.js", "text/javascript; charset=utf-8"),
+                    "/assets/ringside-mark.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-mark.svg", "image/svg+xml"),
+                    "/assets/ringside-live.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-live.svg", "image/svg+xml"),
+                    "/assets/ringside-attention.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-attention.svg", "image/svg+xml"),
+                }
+                if path in frontend_assets:
+                    asset_path, content_type = frontend_assets[path]
+                    try:
+                        body = asset_path.read_bytes()
+                    except OSError:
+                        send_error_safe(self, HTTPStatus.NOT_FOUND)
+                        return
+                    send_response_body(self, HTTPStatus.OK, body, content_type=content_type, no_store=True)
                     return
                 if path == "/api/runs":
                     send_json_response(
@@ -6556,8 +5986,8 @@ class PersistentHudServer:
                         }
                     send_json_response(self, payload)
                     return
-                if path.startswith("/api/open-folder"):
-                    query = urllib.parse.urlparse(path).query
+                if path == "/api/open-folder":
+                    query = urllib.parse.urlparse(self.path).query
                     params = urllib.parse.parse_qs(query)
                     name = (params.get("artifact") or [""])[0]
                     run_id = (params.get("run") or [""])[0]
@@ -6574,8 +6004,7 @@ class PersistentHudServer:
                             return
                         if sys.platform == "darwin":
                             subprocess.Popen(["open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            self.send_response(HTTPStatus.NO_CONTENT)
-                            self.end_headers()
+                            send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
                         else:
                             send_error_safe(self, HTTPStatus.NOT_IMPLEMENTED)
                     except Exception:
@@ -11887,25 +11316,25 @@ def create_demo_manifest() -> Path:
         "tasks": [
             {
                 "key": "alpha",
-                "spec": "Create alpha.txt in the current working directory containing exactly: alpha ready\nDo not add punctuation. Do not write any other files.",
-                "check": "test \"$(cat alpha.txt 2>/dev/null)\" = \"alpha ready\" || { echo 'FAIL: alpha.txt missing or content is not alpha ready'; exit 1; }",
-                "verified": "alpha.txt exists and contains exactly the expected text",
+                "spec": "Create alpha.txt in the current working directory containing exactly one line: alpha ready\nEnd the file with exactly one newline. Do not add punctuation. Do not write any other files.",
+                "check": "printf 'alpha ready\\n' | diff -u - alpha.txt || { echo 'FAIL: alpha.txt must contain exactly alpha ready followed by one newline'; exit 1; }",
+                "verified": "alpha.txt exists and contains exactly alpha ready followed by one newline",
                 "expect_files": ["alpha.txt"],
                 "task_type": "probe",
             },
             {
                 "key": "bravo",
-                "spec": "Create bravo.txt in the current working directory containing exactly: bravo ready\nDo not add punctuation. Do not write any other files.",
-                "check": "test \"$(cat bravo.txt 2>/dev/null)\" = \"bravo ready\" || { echo 'FAIL: bravo.txt missing or content is not bravo ready'; exit 1; }",
-                "verified": "bravo.txt exists and contains exactly the expected text",
+                "spec": "Create bravo.txt in the current working directory containing exactly one line: bravo ready\nEnd the file with exactly one newline. Do not add punctuation. Do not write any other files.",
+                "check": "printf 'bravo ready\\n' | diff -u - bravo.txt || { echo 'FAIL: bravo.txt must contain exactly bravo ready followed by one newline'; exit 1; }",
+                "verified": "bravo.txt exists and contains exactly bravo ready followed by one newline",
                 "expect_files": ["bravo.txt"],
                 "task_type": "probe",
             },
             {
                 "key": "charlie",
-                "spec": "Create charlie.txt in the current working directory containing exactly: charlie ready\nDo not add punctuation. Do not write any other files.",
-                "check": "test \"$(cat charlie.txt 2>/dev/null)\" = \"charlie ready\" || { echo 'FAIL: charlie.txt missing or content is not charlie ready'; exit 1; }",
-                "verified": "charlie.txt exists and contains exactly the expected text",
+                "spec": "Create charlie.txt in the current working directory containing exactly one line: charlie ready\nEnd the file with exactly one newline. Do not add punctuation. Do not write any other files.",
+                "check": "printf 'charlie ready\\n' | diff -u - charlie.txt || { echo 'FAIL: charlie.txt must contain exactly charlie ready followed by one newline'; exit 1; }",
+                "verified": "charlie.txt exists and contains exactly charlie ready followed by one newline",
                 "expect_files": ["charlie.txt"],
                 "task_type": "probe",
             },
@@ -12517,6 +11946,25 @@ def start_hud_update_maintenance(
         return None
 
 
+def hud_viewer_seconds_since_ping(port: int) -> float | None:
+    """Read the viewer heartbeat, allowing older HUDs to fail the lookup."""
+    url = f"http://127.0.0.1:{port}/api/viewer-status"
+    with urllib.request.urlopen(url, timeout=1) as response:
+        value = json.load(response).get("seconds_since_viewer")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def hud_has_recent_viewer(port: int) -> bool:
+    """A missing or failed heartbeat lookup should still allow a browser open."""
+    try:
+        seconds = hud_viewer_seconds_since_ping(port)
+        return seconds is not None and 0 <= seconds < 15
+    except Exception:
+        return False
+
+
 def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
     """Make sure the persistent Ringside page is up before a run starts.
 
@@ -12562,18 +12010,31 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
                 break
             time.sleep(0.15)
     if open_browser and not already_alive and hud_is_alive(port):
-        open_in_browser(url)
+        if not (config.reuse_open_tab and hud_has_recent_viewer(port)):
+            open_in_browser(url)
     print(f"Ringside: {url}", flush=True)
 
 
-def run_persistent_hud(config: AppConfig, *, port: int | None, open_viewer: bool) -> int:
+def report_running_hud(config: AppConfig, port: int, *, open_viewer: bool, force_open: bool) -> int:
+    url = f"http://127.0.0.1:{port}"
+    if open_viewer and not force_open and config.reuse_open_tab and hud_has_recent_viewer(port):
+        print(
+            f"Ringside is already open in a browser tab: {url} "
+            "(not opening another; use --force-open to open one anyway)"
+        )
+        return 0
+    print(f"Ringside is already running: {url}")
+    if open_viewer:
+        open_in_browser(url)
+    return 0
+
+
+def run_persistent_hud(
+    config: AppConfig, *, port: int | None, open_viewer: bool, force_open: bool = False,
+) -> int:
     chosen_port = port if port is not None else config.hud_port
     if hud_is_alive(chosen_port):
-        url = f"http://127.0.0.1:{chosen_port}"
-        print(f"Ringside is already running: {url}")
-        if open_viewer:
-            open_in_browser(url)
-        return 0
+        return report_running_hud(config, chosen_port, open_viewer=open_viewer, force_open=force_open)
     server = PersistentHudServer(
         config.state_dir,
         preferred_port=chosen_port,
@@ -12591,11 +12052,7 @@ def run_persistent_hud(config: AppConfig, *, port: int | None, open_viewer: bool
         # winner is the HUD, so this is success (before, main()'s catch-all
         # printed "could not start Ringside..." and exited 2).
         if hud_is_alive(chosen_port):
-            url = f"http://127.0.0.1:{chosen_port}"
-            print(f"Ringside is already running: {url}")
-            if open_viewer:
-                open_in_browser(url)
-            return 0
+            return report_running_hud(config, chosen_port, open_viewer=open_viewer, force_open=force_open)
         print(str(exc), file=sys.stderr)
         return 1
     start_hud_update_maintenance(
@@ -12786,6 +12243,7 @@ def build_parser() -> argparse.ArgumentParser:
     hud_parser.add_argument("--config", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     hud_parser.add_argument("--port", type=int, help=f"port to bind on 127.0.0.1 (default: {DEFAULT_HUD_PORT})")
     hud_parser.add_argument("--no-open", action="store_true", help="start the server without opening a browser")
+    hud_parser.add_argument("--force-open", action="store_true", help="open a new browser tab even if Ringside is already open")
 
     db_parser = subparsers.add_parser("db", help="manage the derived SQLite read model")
     db_parser.add_argument("--config", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -12903,6 +12361,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                 lint_config = None
                 config_error = str(exc)
+            else:
+                print_engine_bin_diagnostics(lint_config)
             findings = lint_manifest(
                 manifest,
                 config=lint_config,
@@ -12927,6 +12387,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_catalog_command(args)
 
         config = AppConfig.load(args.config)
+        print_engine_bin_diagnostics(config)
         if args.command == "db":
             return run_db_command(config, args)
         if args.command == "models":
@@ -12936,6 +12397,7 @@ def main(argv: list[str] | None = None) -> int:
                 config,
                 port=args.port,
                 open_viewer=not args.no_open,
+                force_open=args.force_open,
             )
         if args.command == "ask":
             if args.timeout_s <= 0:
