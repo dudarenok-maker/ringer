@@ -172,6 +172,7 @@ const models = {
       first_try_pass_rate: 0.91,
       pass_rate: 0.95,
       latest_note: "Fresh note <b>escaped</b>",
+      last_seen: "2026-10-05T02:00:00+00:00",
     },
     {
       model_display: "Unscored",
@@ -274,6 +275,11 @@ const data = {
   for (const value of [1234567, 196553, 5000, 1000000])
     assert.ok(unscored.includes(`<td>${value.toLocaleString()}</td>`), value);
   assert.doesNotMatch(env.el("model-rows").innerHTML, />0%</);
+  // "Last used" is a date: hours since a model ran is unreadable after a week.
+  const signals = env.el("model-signal-rows").innerHTML;
+  assert.match(signals, /<td>October 5, 2026<\/td>/);
+  assert.match(unscored, /<td>unknown<\/td>/);
+  assert.doesNotMatch(signals, / ago</);
   env.change("task-type", "research");
   assert.match(env.el("model-rows").innerHTML, /33%/);
   assert.doesNotMatch(env.el("model-rows").innerHTML, /Model B/);

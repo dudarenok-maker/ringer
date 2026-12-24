@@ -65,6 +65,20 @@
       ? `${duration((Date.now() - t) / 1000)} ago`
       : "time not reported";
   };
+  // The logged calendar day, not a duration: a model can go unused for months.
+  const calendarDate = (value) => {
+    const text = String(value || "").trim();
+    if (!text) return "unknown";
+    const day = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const date = day ? new Date(day[1], day[2] - 1, day[3]) : new Date(text);
+    return Number.isFinite(date.getTime())
+      ? date.toLocaleDateString("en-US", {
+          month: "long",
+          day: "numeric",
+          year: "numeric",
+        })
+      : text;
+  };
   const keyOf = (task, i = 0) =>
     String(task.key || task.task_key || `task-${i + 1}`);
   function kind(task, run) {
@@ -635,7 +649,7 @@
       sorted
         .map(
           (r) =>
-            `<tr><td>${modelName(r)}</td><td>${esc(r.lab || "Unknown")}</td><td>${esc(r.harness || r.engine || "Unknown")}</td><td>${esc(r.access || "Unknown")}</td><td>${r.misrouted || r.unattributed ? "Not ranked" : esc(r.tier || "Unranked")}</td><td>${num(r.tasks)}</td><td>${rate(r.first_try_pass_rate, r)}</td><td>${rate(r.pass_rate, r)}</td><td>${tokens(r.median_tokens)}</td><td>${tokens(r.total_tokens)}</td><td>${tokens(r.total_input, r.total_cache_write)}</td><td>${tokens(r.total_output)}</td><td>${tokens(r.total_cache_read)}</td><td>${speed(r)}</td><td>${esc(age(r.last_seen))}</td><td class="judgment-notes">${esc(r.latest_note || (r.notes || []).join("\n"))}</td></tr>`,
+            `<tr><td>${modelName(r)}</td><td>${esc(r.lab || "Unknown")}</td><td>${esc(r.harness || r.engine || "Unknown")}</td><td>${esc(r.access || "Unknown")}</td><td>${r.misrouted || r.unattributed ? "Not ranked" : esc(r.tier || "Unranked")}</td><td>${num(r.tasks)}</td><td>${rate(r.first_try_pass_rate, r)}</td><td>${rate(r.pass_rate, r)}</td><td>${tokens(r.median_tokens)}</td><td>${tokens(r.total_tokens)}</td><td>${tokens(r.total_input, r.total_cache_write)}</td><td>${tokens(r.total_output)}</td><td>${tokens(r.total_cache_read)}</td><td>${speed(r)}</td><td>${esc(calendarDate(r.last_seen))}</td><td class="judgment-notes">${esc(r.latest_note || (r.notes || []).join("\n"))}</td></tr>`,
         )
         .join(""),
     );

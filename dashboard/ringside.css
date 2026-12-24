@@ -1013,6 +1013,10 @@ dialog p {
 .health-table td:nth-child(4) {
   overflow-wrap: anywhere;
 }
+/* Evidence: stay readable in a narrow window; the dialog body scrolls sideways. */
+#health-table td:nth-child(4) {
+  min-width: 200px;
+}
 .health-empty {
   color: var(--muted);
 }

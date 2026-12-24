@@ -1490,6 +1490,28 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         self.assertIn("claude", out["html"])
         self.assertIn("state-unknown", out["html"])
 
+    def lane_chips(self, lanes_js: str) -> str:
+        return self.run_js(f"""
+        const fakePanel = {{ hidden: true, innerHTML: '', classList: {{ toggle() {{}}, remove() {{}} }} }};
+        global.document = {{ getElementById: id => (id === 'lanes-panel' ? fakePanel : null) }};
+        const nowIso = new Date().toISOString();
+        global.fetch = async () => ({{ ok: true, json: async () => ({{ generated_utc: nowIso, lanes: {lanes_js} }}) }});
+        installLanesPanel();
+        await new Promise(r => setTimeout(r, 50));
+        console.log(JSON.stringify({{ html: fakePanel.innerHTML }}));
+        """)["html"]
+
+    def test_lane_engine_name_and_tooltip_are_escaped(self) -> None:
+        html = self.lane_chips("""[{ engine: '<img src=x>', state: 'paused', paused_until: '"><script>' }]""")
+        self.assertIn('<span class="lane-engine">&lt;img src=x&gt;</span>', html)
+        self.assertIn('title="state: paused - parked until &quot;&gt;&lt;script&gt;"', html)
+
+    def test_an_unrecognised_lane_state_shows_as_unknown(self) -> None:
+        html = self.lane_chips("[{ engine: 'cline', state: 'rebooting' }]")
+        self.assertIn('class="lane-chip state-unknown" title="state: unknown"', html)
+        self.assertIn('<span class="lane-detail">unknown</span>', html)
+        self.assertNotIn("rebooting", html)
+
     def test_a_wrong_typed_paused_until_degrades_instead_of_throwing(self) -> None:
         # M3-adjacent: paused_until.slice() on a non-string used to be
         # unguarded; still a "chip crashes, others freeze" shape under B2's
@@ -2043,6 +2065,16 @@ class HealthPanelSourceTests(unittest.TestCase):
         self.assertIn("closeBtn.addEventListener(\"click\", () => dialog.close())", self.js)
         self.assertIn("if (event.target === dialog) dialog.close();", self.js)
 
+    def test_evidence_column_keeps_a_readable_width_and_the_dialog_scrolls(self):
+        # Without the min-width, overflow-wrap: anywhere lets the column shrink
+        # to about one word in a phone-width window.
+        css = ringside_source("ringside.css")
+        rule = re.search(r"#health-table td:nth-child\(4\) \{\s*min-width: (\d+)px;", css)
+        self.assertIsNotNone(rule, "the Evidence column has no min-width in ringside.css")
+        self.assertGreaterEqual(int(rule.group(1)), 160)
+        body = css[css.index(".health-dialog-body {") :]
+        self.assertIn("overflow-x: auto;", body[: body.index("}")])
+
     # --- pass-2 review fixes: static pins ------------------------------------
     # These pin the SHAPE of each fix (the literal that must exist / must not
     # exist) so a future edit cannot silently reopen one of these holes without
@@ -2246,13 +2278,43 @@ class HealthPanelBehaviorTests(unittest.TestCase):
           fetchQueue = [{ tickets: [], engines: [], errors: [], partial: false }];
           installHealthPanel();
           await new Promise(r => setImmediate(r));
+          // A good check first, so there is an engine table for the failure to hide.
+          fetchQueue = [{ tickets: [], engines: [{ engine: "x", flagged: false, rate: 90, ok: 9, recent: 10, span_hrs: 1, credit_dead: 0, advice: "" }], errors: [], partial: false }];
+          await els["health-check-btn"]._listeners.click();
+          const enginesHiddenBefore = els["health-engines-table"].hidden;
           fetchQueue = [{ error: "doctor <failed>" }];
           await els["health-check-btn"]._listeners.click();
-          console.log(JSON.stringify({ html: els["health-table-tbody"].innerHTML, badge: els["health-badge"].textContent, enginesHidden: els["health-engines-table"].hidden }));
+          console.log(JSON.stringify({ html: els["health-table-tbody"].innerHTML, badge: els["health-badge"].textContent, enginesHiddenBefore, enginesHidden: els["health-engines-table"].hidden, headHidden: els["health-engines-head"].hidden }));
         """)
+        self.assertFalse(out["enginesHiddenBefore"])
         self.assertIn("doctor &lt;failed&gt;", out["html"])
         self.assertEqual("?", out["badge"])
         self.assertTrue(out["enginesHidden"])
+        self.assertTrue(out["headHidden"])
+
+    def test_a_failed_background_poll_resets_the_badge_to_unknown(self):
+        out = self.run_harness("""
+          const stuck = { tickets: [{ number: 9, severity: "stuck" }], engines: [], errors: [], partial: false };
+          const badge = byId("health-badge");
+          const seen = () => [badge.textContent, badge.classList.contains("is-unknown"), badge.classList.contains("is-visible")];
+          fetchQueue = [stuck];
+          installHealthPanel();
+          await new Promise(r => setImmediate(r));
+          const found = seen();
+          fetchQueue = [{ error: "doctor failed" }];
+          await intervalFn();
+          const errored = seen();
+          fetchQueue = [stuck];
+          await intervalFn();
+          const recovered = seen();
+          global.fetch = async () => { throw new Error("offline"); };
+          await intervalFn();
+          console.log(JSON.stringify({ found, errored, recovered, offline: seen() }));
+        """)
+        self.assertEqual(["1", False, True], out["found"])
+        self.assertEqual(["?", True, True], out["errored"])
+        self.assertEqual(["1", False, True], out["recovered"])
+        self.assertEqual(["?", True, True], out["offline"])
 
     def test_partial_true_with_zero_findings_reads_as_unknown_not_clean(self):
         out = self.run_harness("""
