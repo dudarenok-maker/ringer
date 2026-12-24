@@ -5889,6 +5889,30 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         self.server_port = port
 
 
+class LoopbackRequestHandler(BaseHTTPRequestHandler):
+    """Refuses any request not addressed to this machine by a loopback name.
+
+    Binding 127.0.0.1 does not stop another site's hostname from resolving
+    here, so the Host header is checked before any method or route runs. A
+    missing Host is refused too: every real client sends one.
+    """
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) == 1 and re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?", hosts[0], re.IGNORECASE):
+            return True
+        body = b"Forbidden\n"
+        with contextlib.suppress(ConnectionError):
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        return False
+
+
 class PersistentHudServer:
     def __init__(
         self,
@@ -5916,7 +5940,7 @@ class PersistentHudServer:
         preferred_port = self.preferred_port
         server_ref = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 path = urllib.parse.urlparse(self.path).path
                 if path == "/api/viewer-ping":
@@ -6122,7 +6146,7 @@ class Dashboard:
         state_path = self.state_path
         artifact_root = state_path.parent.parent / "artifacts"
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 path = urllib.parse.urlparse(self.path).path
                 if path == "/":
