@@ -735,11 +735,11 @@ class RealRegistryDefaultsTests(unittest.TestCase):
             {"DeepSeek V4.1 Flash": 2, "GLM 5.3": 1, "DeepSeek V4 Pro": 1},
         )
 
-    def test_current_claude_and_cline_free_models_resolve_registered(self) -> None:
+    def test_current_claude_and_last_cline_free_models_resolve_registered(self) -> None:
         # The claude lane now runs claude-sonnet-5-6, claude-opus (the
-        # supervise lane) runs claude-opus-5-6, and cline-free runs
-        # cline-free/mimo-v2.6-flash (was step-5-preview, open-engine#102,
-        # retired 2026-10-15). Unregistered, each
+        # supervise lane) runs claude-opus-5-6, and cline-free (engine
+        # retired 2026-12-24) last ran cline-free/mimo-v2.6-flash (was
+        # step-5-preview, open-engine#102, retired 2026-10-15). Unregistered, each
         # resolved as lab "(unverified)" / confidence "fallback". The defaults
         # must point at the current keys; the older entries stay (append-only).
         registry = self._real_registry()

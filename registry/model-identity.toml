@@ -105,9 +105,10 @@ last_verified = 2026-07-10
 # Five more are RETIRED (`cline`, the three cline-pass-* keys and `cline-free`)
 # and stay only to identify historical rows. Harness is identical for all ten,
 # and for the cloud/metered ones
-# `access` is what tells them apart - EXCEPT the three cline-pass-* lanes,
-# which share one prepaid balance and so one `access` ("Cline Pass"); only
-# their model row distinguishes them. THAT ALSO HOLDS FOR THE THREE LOCAL LANES: they all run
+# `access` is what tells them apart - EXCEPT `cline` and the three
+# cline-pass-* keys, which shared one prepaid balance and so one `access`
+# ("Cline Pass"); only their model row distinguishes them, and `cline` and
+# cline-pass-deepseek41flash share even that, so they show as one row. THAT ALSO HOLDS FOR THE THREE LOCAL LANES: they all run
 # on this box's own GPUs, so cline-qwen-local, cline-qwen-local-256k and
 # cline-muse-local share the identical `access` string
 # ("Local (llama.cpp/llama-swap, unmetered)") as well as harness - among
@@ -269,7 +270,7 @@ last_verified = 2026-09-19
 
 [engines.cline.models."deepseek/deepseek-v4-flash"]
 # THE FREE ROUTE UNDER THE OLD ENGINE KEY, ERA 1. Cline Free and Cline Pass
-# are two budgets that COEXIST - free was never superseded by the pass - but
+# were two budgets that COEXISTED - free was never superseded by the pass - but
 # before the cline-free engine key existed, a run took the free route by
 # forcing the prefixed slug through this one. Those rows are still in the
 # log, and they cost free-tier quota, not pass balance. Registering the
@@ -286,7 +287,7 @@ source = "observed 2026-08-15: this route hit the free tier's daily cap mid-run"
 last_verified = 2026-08-18
 
 [engines.cline.models."deepseek/deepseek-v4.1-flash"]
-# THE FREE ROUTE UNDER THE OLD ENGINE KEY, ERA 2 (current). Same override
+# THE FREE ROUTE UNDER THE OLD ENGINE KEY, ERA 2 (the last one). Same override
 # reasoning as the era-1 entry above: a run that forces this bare slug through
 # the `cline` engine key (rather than routing via `cline-free`) still spends
 # free-tier quota, not the Cline Pass balance - this entry is what keeps the
@@ -302,8 +303,8 @@ last_verified = 2026-09-19
 # under these three keys; they stay because the ringer DB holds their rows.
 # The three Cline Pass lanes (open-engine#97). Same Cline CLI (`-P cline-pass`)
 # and the same prepaid ClinePass balance, so harness and access match the
-# retired `cline` key; the model row is what tells them apart. Slugs are the
-# `model_default` in open-engine's config/ringer-config.toml. All three slugs
+# retired `cline` key; the model row is what tells them apart. Slugs were the
+# `model_default` in open-engine's config/ringer-config.toml until 2026-12-24. All three slugs
 # were live-probed: deepseek-v4.1-flash 2026-09-19 (under `cline`), and glm-5.3
 # and deepseek-v4-pro 2026-10-08 in open-engine (isolated CLINE_DATA_DIR; both
 # answered, the session store recorded exactly those ids, and a bogus
