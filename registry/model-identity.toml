@@ -127,7 +127,8 @@ last_verified = 2026-07-10
 #                     (was qwen3.7-max until 2026-09-19)
 #   cline-qwen-local  qwen38-gsqrco-iq3-96k on this box's own GPUs (llama.cpp/llama-swap), unmetered
 #   cline-qwen-local-256k  qwen38-gsqrco-iq3-256k, same GPUs, 256k ctx, unmetered
-#   cline-muse-local  muse-glimmer-agent-256k on the same GPUs (llama.cpp/llama-swap), unmetered
+#   cline-muse-local  muse-glimmer-agent on the same GPUs (llama.cpp/llama-swap), unmetered
+#                     (was muse-glimmer-agent-256k until 2026-12-24)
 #
 # Access values are operator-confirmed: the claude, cline, cline-free and
 # cline-glm routes 2026-08-18 (the cline-pass-* keys inherit the `cline` pass
@@ -142,13 +143,15 @@ last_verified = 2026-07-10
 # and manifest; cline-qwen-local's 2026-08-30 era (qwen38-gsqrco-iq3-96k) and
 # cline-qwen-local-256k because that GGUF was sourced and probed directly on
 # box (see that entry's own `source` field) - NOT because it inherits the
-# older eras' Ollama-tag provenance, which is a different file. This is an
-# append-only historical table, not a "what does the lane run today" one:
-# cline-qwen-local and cline-muse-local below each carry FOUR model-key
-# entries, one per serving-stack/quant era - but "four eras" does not mean
-# "four eras with real runs.jsonl rows"; see each block's own era comment for
-# which ones actually have logged rows. One model surfaced under multiple ids
-# across multiple eras is one identity, not several.
+# older eras' Ollama-tag provenance, which is a different file.
+# cline-muse-local's 2026-12-24 era (muse-glimmer-agent) is likewise its own
+# file with its own `source`. This is an append-only historical table, not a
+# "what does the lane run today" one: cline-qwen-local below carries FOUR
+# model-key entries and cline-muse-local FIVE, one per serving-stack/weights
+# era - but an era does not imply real runs.jsonl rows; see each block's own
+# era comment. One model surfaced under multiple ids across multiple eras is
+# one identity, not several; cline-muse-local's era 5 is a different model
+# (Muse Glimmer 1.5), so it is a second identity.
 #
 # cline-qwen-local's 2026-08-30 era IS a real weights change, not just an id
 # rename like its predecessors: the dense IQ4 quant was replaced with
@@ -601,21 +604,18 @@ source = "huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF, IQ3_XXS.gguf = 10
 last_verified = 2026-08-30
 
 [engines.cline-muse-local]
-# NO LONGER "registered before its first row" - that described this block's
-# original 2026-08-19 state, before eras 1-3 below had logged anything. All
-# three now have real runs.jsonl rows (3, 3 and 4 respectively, counted
-# 2026-08-30). Era 4 (muse-glimmer-agent-256k, added the same day) IS
-# registered before its first row, same reasoning as originally applied to
-# the whole block: it would otherwise land as an unregistered slug on its
-# first real dispatch and need this whole pass again. Same model as
-# [engines.copilot-muse]; that entry's source is cited unchanged, for the
-# same reason as above - the GGUF weights have never changed across any of
-# this lane's four eras (unlike cline-qwen-local's era 4).
+# Era 5 (muse-glimmer-agent, 2026-12-24) is registered before its first row:
+# it would otherwise land as an unregistered slug on its first real dispatch.
+#
+# SAME MODEL AS [engines.copilot-muse], BUT ONLY FOR ERAS 1-4: their GGUF
+# weights never changed, so they cite that entry's source. THIS DOES NOT COVER
+# ERA 5 (the current default_model_key), which is a different model in a
+# different file - see that entry's own source.
 harness = "Cline CLI"
 access = "Local (llama.cpp/llama-swap, unmetered)"
-default_model_key = "muse-glimmer-agent-256k"
+default_model_key = "muse-glimmer-agent"
 
-# FOUR ID FORMS, ONE MODEL, FOUR SERVING-STACK/CONTEXT ERAS - see the matching
+# ERAS 1-4: FOUR ID FORMS, ONE MODEL, FOUR SERVING-STACK/CONTEXT ERAS - see the matching
 # comment on cline-qwen-local above for the shape; this lane's own weights
 # never changed across any of these four (unlike cline-qwen-local's era 4),
 # so every rename here is a truer id, not a different file:
@@ -628,9 +628,9 @@ default_model_key = "muse-glimmer-agent-256k"
 #      still passed the old bare Ollama-tag name with no suffix.
 #   3. "muse-glimmer-agent-96k"        - 2026-08-28..08-30, carrying the real
 #      98304 (96k) context window llama-swap's config.yaml served that era.
-#   4. "muse-glimmer-agent-256k"       - 2026-08-30 onward (CURRENT, and the
-#      default_model_key above). The GGUF file is UNCHANGED from era 3 - the
-#      model's GGUF-declared context_length (131072) turned out to be Meta's
+#   4. "muse-glimmer-agent-256k"       - 2026-08-30..12-24. (Era 5, the
+#      default_model_key above, is DIFFERENT weights - see below.) The GGUF
+#      file is UNCHANGED from era 3 - the model's GGUF-declared context_length (131072) turned out to be Meta's
 #      conservative default, not the true trained window; the real 262144
 #      (256k) was unlocked with llama-server's --override-kv, confirmed
 #      working and benchmarked at the same speed as era 3's 98304.
@@ -665,6 +665,15 @@ lab = "Meta"
 confidence = "verified"     # same GGUF blob as the -96k era above; only the served context number and an --override-kv flag changed, not the weights
 source = "https://developer.meta.com/ai/lp/muse-glimmer/ - same local build as the -96k entry above (library/muse-glimmer weights blob sha256-71b5c9c9, vision projector omitted); 262144 native context confirmed against unsloth.ai/docs/models/muse-glimmer (\"Maximum context length: 131,072 (default) up to 262,144\") and loaded/benchmarked on box 2026-08-30 via llama-server --override-kv \"muse-glimmer.context_length=int:262144\""
 last_verified = 2026-08-30
+
+# ERA 5, 2026-12-24: DIFFERENT WEIGHTS (Muse Glimmer 1.5), stable id with no
+# context suffix. Unlike eras 1-4 above, this is a new model, not a rename.
+[engines.cline-muse-local.models."muse-glimmer-agent"]
+display = "Muse Glimmer 1.5 30B (agent)"
+lab = "Meta"
+confidence = "verified"
+source = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B - Meta, 30B params, Apache 2.0; weights are ISTA-DASLab's IQ3_XXS quant of it, https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF; local file sha256-744d7b43, vision projector omitted; configured at 262144 ctx, not yet load-tested"
+last_verified = 2026-12-24
 
 [engines.copilot]
 # NO MODELS BLOCK, DELIBERATELY. A free-plan account can only use `auto`, which
