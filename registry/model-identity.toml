@@ -100,10 +100,11 @@ source = "manifest model field; OpenRouter slug meta-llama/llama-3.3-70b-instruc
 last_verified = 2026-07-10
 
 # ---------------------------------------------------------------------------
-# The Open Engine worker lanes on this box. NINE live engine keys here are the
-# SAME Cline runtime on nine CONCURRENTLY AVAILABLE routes - not a succession
-# (the retired `cline` key is the one succession, kept for its historical
-# rows). Harness is identical for all nine, and for the cloud/metered ones
+# The Open Engine worker lanes on this box. FIVE live engine keys here are the
+# SAME Cline runtime on five CONCURRENTLY AVAILABLE routes - not a succession.
+# Five more are RETIRED (`cline`, the three cline-pass-* keys and `cline-free`)
+# and stay only to identify historical rows. Harness is identical for all ten,
+# and for the cloud/metered ones
 # `access` is what tells them apart - EXCEPT the three cline-pass-* lanes,
 # which share one prepaid balance and so one `access` ("Cline Pass"); only
 # their model row distinguishes them. THAT ALSO HOLDS FOR THE THREE LOCAL LANES: they all run
@@ -116,10 +117,10 @@ last_verified = 2026-07-10
 # matching access as a bug; the model column is the discriminator there.
 #
 #   cline             RETIRED 2026-10-08 (open-engine#97); historical rows only. Was Cline Pass, prepaid balance
-#   cline-pass-deepseek41flash  Cline Pass, prepaid balance (successor to `cline`)
-#   cline-pass-glm53            glm-5.3 on the same Cline Pass balance
-#   cline-pass-ds4pro           deepseek-v4-pro on the same Cline Pass balance
-#   cline-free        Cline free tier, hard daily quota
+#   cline-pass-deepseek41flash  RETIRED 2026-12-24; historical rows only. Cline Pass, prepaid balance (successor to `cline`)
+#   cline-pass-glm53            RETIRED 2026-12-24; historical rows only. glm-5.3 on the same Cline Pass balance
+#   cline-pass-ds4pro           RETIRED 2026-12-24; historical rows only. deepseek-v4-pro on the same Cline Pass balance
+#   cline-free        RETIRED 2026-12-24; historical rows only. Cline free tier, hard daily quota
 #   cline-glm         glm-5.2 on BytePlus ARK, Lite package
 #   cline-qwen-cloud  qwen3.8-flash on the operator's Alibaba MaaS token plan
 #                     (was qwen3.7-max until 2026-09-19)
@@ -297,6 +298,8 @@ confidence = "unverified"
 source = "live probe 2026-09-19: cline.exe -P cline-pass -m deepseek/deepseek-v4.1-flash resolves - i.e. the bare slug still forces the free route even under the PASS provider flag, same as era 1's entry proved for the old id; this entry exists to keep that forced-free-route run attributed correctly if it is ever logged under the `cline` engine key instead of `cline-free`"
 last_verified = 2026-09-19
 
+# RETIRED 2026-12-24: the operator no longer uses Cline Pass. No new run logs
+# under these three keys; they stay because the ringer DB holds their rows.
 # The three Cline Pass lanes (open-engine#97). Same Cline CLI (`-P cline-pass`)
 # and the same prepaid ClinePass balance, so harness and access match the
 # retired `cline` key; the model row is what tells them apart. Slugs are the
@@ -385,6 +388,8 @@ confidence = "unverified"
 source = "live probe 2026-09-19 under the retired `cline` key: cline.exe -P cline-pass -m deepseek/deepseek-v4.1-flash resolves; free-route billing per the 2026-08-15 daily-cap hit on the era-1 slug; not re-probed under cline-pass-ds4pro, which shares the template"
 last_verified = 2026-09-19
 
+# RETIRED 2026-12-24: the operator no longer uses Cline's free tier. No new run
+# logs under this key; it stays because the ringer DB holds its rows.
 [engines.cline-free]
 harness = "Cline CLI"
 access = "Cline free tier"       # operator-confirmed 2026-08-18; hard daily quota
@@ -428,7 +433,7 @@ source = "open-engine#102 (live probe 2026-10-10: cline -P cline -m cline-free/s
 last_verified = 2026-10-10
 
 [engines.cline-free.models."cline-free/mimo-v2.6-flash"]
-# ERA 4 (CURRENT, and the default_model_key above). cline-free/step-5-preview ->
+# ERA 4 (the last one, and the default_model_key above). cline-free/step-5-preview ->
 # cline-free/mimo-v2.6-flash 2026-10-17 (open-engine#112, issue #111): the
 # former's free promotion ended
 # 2026-10-15, so the free lane was repointed at MiMo-V2.6-Flash, the model
