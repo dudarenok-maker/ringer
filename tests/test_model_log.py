@@ -702,6 +702,27 @@ class RealRegistryDefaultsTests(unittest.TestCase):
                 self.assertEqual(identity.access, "Cline free tier")
                 self.assertEqual(identity.confidence, confidence)
 
+    def test_cline_muse_local_every_era_keeps_its_identity(self) -> None:
+        # Append-only: era 5 is different weights (Muse Glimmer 1.5), so rows
+        # logged under the older ids must keep saying Muse Glimmer 30B.
+        registry = self._real_registry()
+        self.assertEqual(
+            registry.defaults.get("cline-muse-local"), "muse-glimmer-agent"
+        )
+        for slug, display in (
+            ("muse-glimmer-agent-64k:latest", "Muse Glimmer 30B (agent 64k)"),
+            ("muse-glimmer-agent-64k", "Muse Glimmer 30B (agent 64k)"),
+            ("muse-glimmer-agent-96k", "Muse Glimmer 30B (agent 96k)"),
+            ("muse-glimmer-agent-256k", "Muse Glimmer 30B (agent 256k)"),
+            ("muse-glimmer-agent", "Muse Glimmer 1.5 30B (agent)"),
+        ):
+            with self.subTest(slug=slug):
+                identity = registry.resolve("cline-muse-local", slug)
+                self.assertFalse(identity.unregistered)
+                self.assertEqual(identity.model_display, display)
+                self.assertEqual(identity.lab, "Meta")
+                self.assertEqual(identity.confidence, "verified")
+
     def test_pass_lane_rows_land_in_their_own_named_scoreboard_rows(self) -> None:
         registry = self._real_registry()
         lanes = (
