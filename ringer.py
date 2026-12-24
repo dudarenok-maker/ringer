@@ -5900,7 +5900,8 @@ class LoopbackRequestHandler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        hosts = self.headers.get_all("Host", [])
+        # HTTP/0.9 has no headers; Python 3.14 then leaves a plain dict here.
+        hosts = self.headers.get_all("Host", []) if self.request_version != "HTTP/0.9" else []
         if len(hosts) == 1 and re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?", hosts[0], re.IGNORECASE):
             return True
         body = b"Forbidden\n"

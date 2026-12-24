@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import http.client
+import socket
 import sys
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -85,6 +88,23 @@ class HudHostCheckTests(unittest.TestCase):
             with self.subTest(server=name, method="POST"):
                 self.assertEqual(403, self.request(port, "/", ("evil.test",), "POST")[0])
         self.assertIsNone(self.hud.last_viewer_ping)
+
+    def test_http_0_9_requests_are_refused_without_an_error(self) -> None:
+        # Python 3.14 leaves headers as a plain dict for HTTP/0.9; do the same on
+        # every version, so this fails on older ones too if that breaks the check.
+        parse_request = BaseHTTPRequestHandler.parse_request
+
+        def parse_like_3_14(handler: BaseHTTPRequestHandler) -> bool:
+            parsed = parse_request(handler)
+            handler.headers = {}
+            return parsed
+
+        for name, (port, _paths) in self.servers.items():
+            with self.subTest(server=name), mock.patch.object(BaseHTTPRequestHandler, "parse_request", parse_like_3_14):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock, sock.makefile("rb") as reply:
+                    sock.sendall(b"GET /\r\n\r\n")
+                    # HTTP/0.9 has no status line or headers, only the body.
+                    self.assertEqual(b"Forbidden\n", reply.read())
 
     def test_ringers_own_liveness_probe_is_served(self) -> None:
         self.assertTrue(hud_is_alive(self.servers["hud"][0]))
