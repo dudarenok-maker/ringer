@@ -54,7 +54,8 @@ function environment(payload, native = false) {
   const elements = new Map(),
     docEvents = {},
     timers = [],
-    calls = [];
+    calls = [],
+    timeouts = [];
   const el = (id) => {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
@@ -98,11 +99,26 @@ function environment(payload, native = false) {
       URL,
       localStorage: { getItem: () => null, setItem() {} },
       setInterval: (fn, ms) => timers.push({ fn, ms }),
-      fetch: async (url) => {
+      // Stands in for the browser's: expire() below is the clock running out.
+      AbortSignal: {
+        timeout: (ms) => {
+          const aborted = new Promise((_, reject) =>
+            timeouts.push({
+              ms,
+              fire: () => reject(new Error("signal timed out")),
+            }),
+          );
+          aborted.catch(() => {});
+          return { aborted };
+        },
+      },
+      fetch: async (url, options) => {
         calls.push(url);
         const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
         const value = payload[resource];
         if (value instanceof Error) throw value;
+        if (typeof value?.then === "function" && options?.signal)
+          await Promise.race([value, options.signal.aborted]);
         return {
           ok: value !== undefined,
           status: value === undefined ? 404 : 200,
@@ -121,6 +137,9 @@ function environment(payload, native = false) {
     el,
     timers,
     calls,
+    window,
+    timeouts,
+    expire: () => timeouts.forEach((t) => t.fire()),
     click: (dataset) =>
       docEvents.click({ target: { closest: () => ({ dataset }) } }),
     input: (id, value) => el(id).events.input({ target: { value } }),
@@ -438,7 +457,7 @@ async function activityTrail() {
   await settle();
   const panel = env.el("task-inspector").innerHTML;
   assert.match(panel, /Waiting for the review/);
-  assert.match(panel, /Review the diff: Read diff\.patch/);
+  assert.match(panel, /Agent Review the diff: Read diff\.patch/);
 
   // An answer that arrives after the operator left is dropped.
   let answer;
@@ -521,6 +540,156 @@ async function activityTrail() {
   none.timers.find((t) => t.ms === 3000).fn();
   await settle();
   assert.equal(none.el("raw-log").open, false);
+
+  // A task that is over, in a run still live, has nothing running.
+  const over = served();
+  over["/api/runs"] = {
+    features: ["activity"],
+    runs: [{ ...live, tasks: [{ key: "k 1", status: "fail" }] }],
+  };
+  over[url] = reply(
+    "g1",
+    [
+      step(1, "t1", "ran", "Commit the change", { status: "running" }),
+      step(2, "ag", "other", "Review the diff", {
+        status: "running",
+        agent: "aa",
+        latest: "Read diff.patch",
+      }),
+    ],
+    { reset: true },
+  );
+  const failed = environment(over);
+  await settle();
+  failed.click({ action: "logs" });
+  await settle();
+  const overTrail = failed.el("activity").innerHTML;
+  assert.equal((overTrail.match(/>stopped</g) || []).length, 2);
+  assert.doesNotMatch(overTrail, /running\.\.\.|step-latest/);
+  // A step that started a subagent says so.
+  assert.match(overTrail, /<span>Agent<\/span>[^>]*>Review the diff/);
+
+  // A request that keeps failing is reported, and the raw log opens once.
+  const broken = served();
+  delete broken[url];
+  const bad = environment(broken);
+  const at = (id) => bad.el(id);
+  const again = async () => {
+    bad.timers.find((t) => t.ms === 3000).fn();
+    await settle();
+  };
+  await settle();
+  bad.click({ action: "logs" });
+  await settle();
+  assert.equal(at("activity-note").textContent, "Activity unavailable: HTTP 404");
+  assert.equal(at("activity-note").hidden, false);
+  assert.equal(at("activity").hidden, true);
+  assert.equal(at("raw-log").open, true);
+  at("raw-log").open = false;
+  await again();
+  assert.equal(at("raw-log").open, false);
+  broken[url] = reply(
+    "h1",
+    [
+      step(1, "ag", "other", "Review the diff", {
+        status: "running",
+        agent: "aa",
+      }),
+    ],
+    { reset: true },
+  );
+  await again();
+  assert.equal(at("activity-note").hidden, true);
+  assert.equal(at("activity").hidden, false);
+  assert.match(at("activity").innerHTML, /Review the diff/);
+  // After a good load the rows stay, marked as old.
+  await again();
+  assert.equal(
+    at("activity-note").textContent,
+    "Activity unavailable: HTTP 404. Showing the last received steps",
+  );
+  assert.match(at("activity").innerHTML, /Review the diff/);
+  broken[`${url}?since=h1`] = reply("h1", []);
+  await again();
+  assert.equal(at("activity-note").hidden, true);
+  // A subagent's group reports its own failure instead of loading for ever.
+  bad.click({ step: "ag", in: "" });
+  await settle();
+  assert.match(
+    at("activity").innerHTML,
+    /class="step-group"><p class="meta">Activity unavailable: HTTP 404<\/p>/,
+  );
+  broken[`${url}?agent=aa`] = reply(
+    "a1",
+    [step(1, "s1", "read", "diff.patch")],
+    { reset: true },
+  );
+  await again();
+  assert.match(at("activity").innerHTML, /diff\.patch/);
+  assert.doesNotMatch(at("activity").innerHTML, /Activity unavailable/);
+  await again();
+  assert.match(
+    at("activity").innerHTML,
+    /Activity unavailable: HTTP 404\. Showing the last received steps<\/p>[\s\S]*diff\.patch/,
+  );
+
+  // A selection in the trail holds the re-render until it is gone.
+  const held = served();
+  const sel = environment(held);
+  const selection = {
+    isCollapsed: false,
+    anchorNode: "inside",
+    focusNode: "inside",
+    removeAllRanges() {
+      this.isCollapsed = true;
+    },
+  };
+  await settle();
+  sel.click({ action: "logs" });
+  await settle();
+  sel.window.getSelection = () => selection;
+  sel.el("activity").contains = (node) => node === "inside";
+  held[`${url}?since=c1`] = reply("c1", [step(5, "t5", "read", "later.py")]);
+  sel.timers.find((t) => t.ms === 3000).fn();
+  await settle();
+  assert.doesNotMatch(sel.el("activity").innerHTML, /later\.py/);
+  selection.isCollapsed = true;
+  sel.timers.find((t) => t.ms === 1000).fn();
+  await settle();
+  assert.match(sel.el("activity").innerHTML, /later\.py/);
+  // Picking a step drops the selection, so the click still shows.
+  selection.isCollapsed = false;
+  sel.click({ step: "t0", in: "" });
+  assert.match(sel.el("activity").innerHTML, /step-detail/);
+  // A selection elsewhere holds nothing.
+  Object.assign(selection, {
+    isCollapsed: false,
+    anchorNode: "out",
+    focusNode: "out",
+  });
+  held[`${url}?since=c1`] = reply("c1", [step(6, "t6", "read", "last.py")]);
+  sel.timers.find((t) => t.ms === 3000).fn();
+  await settle();
+  assert.match(sel.el("activity").innerHTML, /last\.py/);
+
+  // A hung request times out, is reported and does not stop the polling.
+  const hung = served();
+  hung[url] = new Promise(() => {});
+  const slow = environment(hung);
+  await settle();
+  slow.click({ action: "logs" });
+  await settle();
+  assert.ok(slow.timeouts.length && slow.timeouts.every((t) => t.ms === 10000));
+  slow.expire();
+  await settle();
+  assert.equal(
+    slow.el("activity-note").textContent,
+    "Activity unavailable: signal timed out",
+  );
+  hung[url] = reply("i1", [step(1, "t0", "ran", "Recovered")], { reset: true });
+  slow.timers.find((t) => t.ms === 3000).fn();
+  await settle();
+  assert.match(slow.el("activity").innerHTML, /Recovered/);
 
   // Only a live task is followed from the runs page.
   const done = served();

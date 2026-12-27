@@ -1059,6 +1059,15 @@
     [...(act.views.get(agent)?.steps.values() || [])].sort(
       (a, b) => a.seq - b.seq,
     );
+  // Only then can a step still be running; anything unfinished has stopped.
+  const taskLive = (run, task) =>
+    Boolean(task) &&
+    run?.state === "live" &&
+    ["working", "retry"].includes(kind(task, run));
+  // A hung request must not leave its view busy for good.
+  const ACTIVITY_TIMEOUT_MS = 10000;
+  const unavailable = (view) =>
+    `Activity unavailable: ${view.error}${view.available ? ". Showing the last received steps" : ""}`;
   // One task is followed at a time; a change of task or view starts afresh.
   function retarget() {
     const on = activityOn();
@@ -1069,11 +1078,7 @@
     else if (on && state.view === "runs" && !state.compact) {
       const r = selectedRun(),
         t = selectedTask(r);
-      if (
-        t &&
-        r.state === "live" &&
-        ["working", "retry"].includes(kind(t, r))
-      ) {
+      if (taskLive(r, t)) {
         runId = r.run_id;
         taskKey = keyOf(t, r.tasks.indexOf(t));
         key = `runs|${runId}/${taskKey}`;
@@ -1109,6 +1114,7 @@
         steps: new Map(),
         available: null,
         others: 0,
+        error: "",
         busy: false,
       });
     const view = act.views.get(agent);
@@ -1122,13 +1128,30 @@
       .join("&");
     let data;
     try {
-      data = await request(query ? `${act.url}?${query}` : act.url);
-    } catch (_) {
-      return; // Keep the steps shown; the next poll tries again.
+      data = await request(
+        query ? `${act.url}?${query}` : act.url,
+        "json",
+        ACTIVITY_TIMEOUT_MS,
+      );
+    } catch (error) {
+      if (act !== state.activity) return;
+      // With nothing ever loaded, the raw log is all there is to show.
+      if (
+        !agent &&
+        state.view === "logs" &&
+        !view.error &&
+        view.available === null
+      )
+        $("raw-log").open = true;
+      // Keep the steps shown; the next poll tries again.
+      view.error = error.message;
+      if (state.view === "logs") renderTrail();
+      return;
     } finally {
       view.busy = false;
     }
     if (act !== state.activity) return;
+    view.error = "";
     const steps = Array.isArray(data.steps) ? data.steps : [];
     if (data.reset) view.steps.clear();
     for (const step of steps) view.steps.set(step.id, step);
@@ -1153,6 +1176,8 @@
     try {
       detail = await request(
         `${act.url}?detail=${encodeURIComponent(id)}${from ? `&agent=${encodeURIComponent(from)}` : ""}`,
+        "json",
+        ACTIVITY_TIMEOUT_MS,
       );
     } catch (error) {
       if (act.details.has(key)) return;
@@ -1167,6 +1192,8 @@
       key = `${from}/${id}`;
     if (act.open.has(key)) act.open.delete(key);
     else {
+      // Picking a step drops any selection, so the trail may re-render.
+      window.getSelection?.()?.removeAllRanges();
       act.open.set(key, { from, id });
       loadDetail(act, from, id);
       const agent = act.views.get(from)?.steps.get(id)?.agent;
@@ -1208,11 +1235,21 @@
           // A forked subagent's transcript can repeat the step that started it.
           if (step.agent && !parents.includes(step.agent)) {
             const view = act.views.get(step.agent);
-            body += `<div class="step-group">${stepList(act, step.agent, live, [...parents, step.agent]) || `<p class="meta">${view?.available === false ? "No steps from this subagent" : view?.available ? "No steps yet" : "Loading…"}</p>`}</div>`;
+            const failure = view?.error
+              ? `<p class="meta">${esc(unavailable(view))}</p>`
+              : "";
+            const empty =
+              failure ||
+              `<p class="meta">${view?.available === false ? "No steps from this subagent" : view?.available ? "No steps yet" : "Loading…"}</p>`;
+            const rows = stepList(act, step.agent, live, [
+              ...parents,
+              step.agent,
+            ]);
+            body += `<div class="step-group">${rows ? failure + rows : empty}</div>`;
           }
           body += detailHTML(act, key);
         }
-        return `<div class="step-row${failed ? " step-failed" : ""}"><button class="step" data-step="${esc(step.id)}" data-in="${esc(from)}" data-focus="step:${esc(key)}" aria-expanded="${open}"><span class="step-time">${esc(clockTime(step.time))}</span><span>${VERBS[step.kind] || ""}</span><span class="step-summary">${esc(step.kind === "said" ? `"${step.summary}"` : step.summary)}${latest}</span><span class="step-state">${esc(outcome)}</span></button>${body}</div>`;
+        return `<div class="step-row${failed ? " step-failed" : ""}"><button class="step" data-step="${esc(step.id)}" data-in="${esc(from)}" data-focus="step:${esc(key)}" aria-expanded="${open}"><span class="step-time">${esc(clockTime(step.time))}</span><span>${step.agent ? "Agent" : VERBS[step.kind] || ""}</span><span class="step-summary">${esc(step.kind === "said" ? `"${step.summary}"` : step.summary)}${latest}</span><span class="step-state">${esc(outcome)}</span></button>${body}</div>`;
       })
       .join("");
   }
@@ -1223,10 +1260,13 @@
       el = $("activity"),
       note = $("activity-note"),
       missing = main?.available === false;
-    el.hidden = !act.url || missing;
+    el.hidden =
+      !act.url || missing || Boolean(main?.error && main.available === null);
     const text = !act.url
       ? ""
-      : missing
+      : main?.error
+        ? unavailable(main)
+        : missing
         ? "No activity trail for this run"
         : main?.others
           ? `Showing the newest of ${main.others + 1} sessions`
@@ -1234,12 +1274,24 @@
     note.hidden = !text;
     note.textContent = text;
     if (el.hidden) return;
-    const live =
-      state.runs.find((r) => r.run_id === state.runId)?.state === "live";
+    const run = state.runs.find((r) => r.run_id === state.runId);
+    const live = taskLive(
+      run,
+      run?.tasks.find((t, i) => keyOf(t, i) === state.taskKey),
+    );
     const html =
       stepList(act, "", live, []) ||
       `<p class="empty">${main?.available ? "No steps yet." : "Loading activity…"}</p>`;
     if (html === act.html) return;
+    // Re-rendering would lose selected text; a later render catches up.
+    const selection = window.getSelection?.();
+    if (
+      act.html !== null &&
+      selection &&
+      !selection.isCollapsed &&
+      (el.contains(selection.anchorNode) || el.contains(selection.focusNode))
+    )
+      return;
     const top = el.scrollTop,
       atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
     const boxes = new Map(
@@ -1264,15 +1316,18 @@
       .filter((s) => s === newest || (s.status === "running" && s.latest))
       .map(
         (s) =>
-          `<p class="meta current-step">${esc(s.status === "running" && s.latest ? `${s.summary}: ${s.latest}` : `${VERBS[s.kind] || ""} ${s.summary}`)}</p>`,
+          `<p class="meta current-step">${esc(s.status === "running" && s.latest ? `${s.agent ? "Agent " : ""}${s.summary}: ${s.latest}` : `${s.agent ? "Agent" : VERBS[s.kind] || ""} ${s.summary}`)}</p>`,
       )
       .join("");
   }
-  async function request(path, type = "json") {
+  async function request(path, type = "json", timeoutMs = 0) {
     if (!path || !path.startsWith("/"))
       throw new Error("Invalid local resource");
     const base = bridge ? await bridge.serverURL : "";
-    const response = await fetch(base + path, { cache: "no-store" });
+    const response = await fetch(base + path, {
+      cache: "no-store",
+      ...(timeoutMs && { signal: AbortSignal.timeout(timeoutMs) }),
+    });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return type === "text" ? response.text() : response.json();
   }
