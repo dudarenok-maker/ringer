@@ -555,9 +555,14 @@
         /<meta[^>]+http-equiv=["']?refresh["']?[^>]*>/gi,
         "",
       );
-      html = /<head\b/i.test(html)
-        ? html.replace(/<head([^>]*)>/i, `<head$1>${base}`)
-        : `${base}${html}`;
+      // The sandbox does not reach a tab that a link opens, so also forbid
+      // script here, ahead of everything the worker wrote. Only a doctype (and
+      // comments before it) may come first, or the page drops to quirks mode.
+      const lead =
+        /^(?:\s|<!--(?!-?>)(?:(?!--!?>)[^])*-->)*<!doctype[^>]*>/i.exec(
+          html,
+        )?.[0] || "";
+      html = `${lead}<meta http-equiv="Content-Security-Policy" content="script-src 'none'">${base}${html.slice(lead.length)}`;
       if (key === state.frameKey && html === state.frameContent) return;
       const current = $("frame-wrap").querySelector("iframe");
       if (key === state.frameKey && current?.contentDocument?.documentElement) {
@@ -580,7 +585,7 @@
       // lets the refresh above update it in place; popups let its links open.
       iframe.setAttribute(
         "sandbox",
-        "allow-same-origin allow-popups allow-popups-to-escape-sandbox",
+        "allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads",
       );
       iframe.srcdoc = html;
       $("frame-wrap").replaceChildren(iframe);

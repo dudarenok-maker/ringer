@@ -818,7 +818,7 @@ async function activityTrail() {
   assert.match(env.el("frame-wrap").children[0].srcdoc, /saved version/);
   // Set before srcdoc, or the page loads without it. No scripts in the preview.
   const sandbox =
-    "allow-same-origin allow-popups allow-popups-to-escape-sandbox";
+    "allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads";
   assert.equal(env.el("frame-wrap").children[0].sandboxAtSrcdoc, sandbox);
   assert.match(
     env.el("frame-wrap").children[0].srcdoc,
@@ -854,6 +854,26 @@ async function activityTrail() {
   assert.notEqual(next, first);
   assert.match(next.srcdoc, /next version/);
   assert.equal(next.sandboxAtSrcdoc, sandbox);
+  // No script may run even in a new tab a link opens, so the rule comes first.
+  const rule = `<meta http-equiv="Content-Security-Policy" content="script-src 'none'">`;
+  assert.ok(next.srcdoc.startsWith(`${rule}<base `), next.srcdoc);
+  env.timers.find((t) => t.ms === 2000).fn();
+  await settle();
+  assert.equal(env.el("frame-wrap").children[0], next);
+  // A doctype stays ahead of the rule; nothing else of the worker's does.
+  for (const [page, before] of [
+    ["<!-- a --> <!DOCTYPE html>", "<!-- a --> <!DOCTYPE html>"],
+    ["<!-- <head> -->", ""],
+    ["<!--><script>bad()</script>--><!doctype html>", ""],
+    ["<script>bad()</script><head></head>", ""],
+  ]) {
+    data["/artifacts/live/Release.html"] = page;
+    env.timers.find((t) => t.ms === 2000).fn();
+    await settle();
+    const { srcdoc } = env.el("frame-wrap").children[0];
+    assert.ok(srcdoc.startsWith(`${before}${rule}<base `), srcdoc);
+    assert.ok(srcdoc.endsWith(page.slice(before.length)), srcdoc);
+  }
   data["/api/runs"] = new Error("disconnected");
   env.timers.find((t) => t.ms === 1000).fn();
   await settle();

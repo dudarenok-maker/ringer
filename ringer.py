@@ -5892,7 +5892,7 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
         # Workers write these files. The sandbox gives a page its own origin, so
         # its scripts still run but cannot act as the dashboard; nosniff keeps a
         # file from being read as a type it was not served as.
-        headers={"Content-Security-Policy": "sandbox allow-scripts", "X-Content-Type-Options": "nosniff"},
+        headers={"Content-Security-Policy": "sandbox allow-scripts allow-downloads", "X-Content-Type-Options": "nosniff"},
     )
     return True
 

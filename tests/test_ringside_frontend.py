@@ -61,7 +61,7 @@ class RingsideFrontendTests(unittest.TestCase):
         for base, own_pages in [(self.base, ["/", "/ringside.js"]), (run_base, ["/"])]:
             for name in ["x.html", "x.svg"]:
                 with self.subTest(base=base, name=name), urlopen(f"{base}/artifacts/{name}", timeout=5) as response:
-                    self.assertEqual("sandbox allow-scripts", response.headers.get("Content-Security-Policy"))
+                    self.assertEqual("sandbox allow-scripts allow-downloads", response.headers.get("Content-Security-Policy"))
                     self.assertEqual("nosniff", response.headers.get("X-Content-Type-Options"))
             for path in own_pages:
                 with self.subTest(base=base, path=path), urlopen(base + path, timeout=5) as response:

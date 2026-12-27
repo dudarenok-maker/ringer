@@ -84,29 +84,46 @@ interactively launched (the browser is Ringer's primary operator interface).
 
 ## Ringside worker pages
 
-Status: untested (2026-12-28)
+Status: tested (2026-12-28, Chrome 159); Firefox and Safari untested
 
 Purpose: verify in a real browser that a page a worker wrote cannot act as the
 dashboard, and that the preview still refreshes, scrolls, links and downloads.
+
+Result of the 2026-12-28 run: the preview ran no script; its text and PDF links
+opened working new tabs, the PDF viewer working under the sandbox header; an
+in-place refresh kept the same frame and scroll position and showed the new
+text. A report opened directly ran its script and `fetch("/api/runs")` was
+blocked by CORS from origin `null`. Downloads were blocked in both places
+without `allow-downloads` and worked with it (a zip and a blob, directly).
+`javascript:` and `data:` links and a `javascript:` form in the preview ran
+nothing.
+
+Not yet rechecked: the preview's `script-src 'none'` rule was added after that
+run, which matters most for the `javascript:` links in step 9.
 
 Safe actions: the disposable preview above, on a scratch port. Never use 8700.
 
 1. Run `RINGER_NO_SELF_UPDATE=1 python3 tests/ringside_preview.py --port 8766`.
    Its files are in the newest `ringside-preview-*` folder in the system temp
    folder.
-2. Save this as a script outside the repository and run it with that folder as
-   its argument:
+2. Save this as a script outside the repository and run it with two arguments:
+   that folder, then any small PDF.
 
    ```python
-   import pathlib, sys
+   import pathlib, sys, zipfile
    live = pathlib.Path(sys.argv[1]) / "artifacts" / "live"
    (live / "sample.txt").write_text("sample", encoding="utf-8")
    (live / "sample.pdf").write_bytes(pathlib.Path(sys.argv[2]).read_bytes())
+   with zipfile.ZipFile(live / "sample.zip", "w") as archive:
+       archive.writestr("sample.txt", "sample")
    (live / "Website-release.html").write_text("""<p id="ran">script did not run</p>
    <p id="api">no request made</p>
    <p><a href="sample.txt">Open the text file</a></p>
    <p><a href="sample.txt" download>Download the text file</a></p>
+   <p><a href="sample.zip" download>Download the zip</a></p>
    <p><a href="sample.pdf">Open the PDF</a></p>
+   <p><a href="javascript:alert('ran')">Script link</a></p>
+   <p><a href="javascript:alert('ran')" target="_blank" rel="opener">Script link with opener</a></p>
    <div style="height:2000px"></div><p>End of report</p>
    <script>
    document.getElementById("ran").textContent = "script ran";
@@ -115,7 +132,6 @@ Safe actions: the disposable preview above, on a scratch port. Never use 8700.
    </script>""", encoding="utf-8")
    ```
 
-   The second argument is any small PDF.
 3. Open Outputs, then **Website release**. The preview shows the report with
    `script did not run` and `no request made`.
 4. Scroll the preview halfway, then change `End of report` in the live file and
@@ -127,19 +143,12 @@ Safe actions: the disposable preview above, on a scratch port. Never use 8700.
 7. Open `http://127.0.0.1:8766/artifacts/live/Website-release.html` in a new
    tab. It shows `script ran` and `request blocked`, and the console reports the
    request blocked by CORS from origin `null`.
-8. In that tab, click **Download the text file**: the browser saves a file.
-9. In that tab, click **Open the text file** and **Open the PDF**: each shows in
-   the same tab.
-
-If step 6 or 8 saves nothing (the console says the download is disallowed in a
-sandboxed frame or page), add `allow-downloads` to the preview iframe's
-`sandbox` attribute in `dashboard/ringside.js` (step 6) or to the
-`Content-Security-Policy` header in `serve_artifact_path` (step 8), and update
-the test that pins that value.
-
-If the PDF in step 5 or 9 shows a blank or blocked page, record it: the sandbox
-header applies to every worker file, and some browsers will not run their PDF
-viewer under it.
+8. In that tab, click **Download the zip**: the browser saves a file.
+   **Download the text file** shows the text in the same tab instead: the page
+   is a foreign origin, so Chrome ignores `download` on a link to a text file.
+9. In the preview, click **Script link** and **Script link with opener**, each
+   with a plain click, a middle click and a Ctrl+click: nothing happens, and no
+   `ran` dialog appears anywhere.
 
 Cleanup: Ctrl-C the preview; its temporary directory is removed. Delete the
 script and any downloaded file.
