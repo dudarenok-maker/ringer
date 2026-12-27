@@ -576,6 +576,12 @@
       state.frameContent = html;
       const iframe = document.createElement("iframe");
       iframe.title = `${a.name} output preview`;
+      // Set before srcdoc. No scripts: a worker wrote this page. Same origin
+      // lets the refresh above update it in place; popups let its links open.
+      iframe.setAttribute(
+        "sandbox",
+        "allow-same-origin allow-popups allow-popups-to-escape-sandbox",
+      );
       iframe.srcdoc = html;
       $("frame-wrap").replaceChildren(iframe);
     } catch (error) {
@@ -587,8 +593,7 @@
       );
     }
   }
-  // Same-origin local output documents have always been executable previews.
-  // Retain their DOM nodes so scripts, scroll position and disclosures survive polling.
+  // Retain the preview's DOM nodes so scroll position and disclosures survive polling.
   function morphPreview(have, want) {
     if (have.nodeType === 1) {
       for (const name of have.getAttributeNames())

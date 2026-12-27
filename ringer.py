@@ -5706,6 +5706,7 @@ def send_response_body(
     *,
     content_type: str,
     no_store: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> None:
     try:
         handler.send_response(status)
@@ -5717,6 +5718,8 @@ def send_response_body(
             handler.send_header("Vary", "Origin")
         if no_store:
             handler.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            handler.send_header(name, value)
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
         handler.wfile.write(body)
@@ -5886,6 +5889,10 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
         body,
         content_type=artifact_content_type(artifact_path),
         no_store=True,
+        # Workers write these files. The sandbox gives a page its own origin, so
+        # its scripts still run but cannot act as the dashboard; nosniff keeps a
+        # file from being read as a type it was not served as.
+        headers={"Content-Security-Policy": "sandbox allow-scripts", "X-Content-Type-Options": "nosniff"},
     )
     return True
 

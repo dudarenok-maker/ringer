@@ -37,6 +37,14 @@ function environment(payload, native = false) {
     setAttribute(k, v) {
       this.attrs[k] = v;
     }
+    // What the sandbox allowed at the moment the frame was given its page.
+    set srcdoc(html) {
+      this.page = html;
+      this.sandboxAtSrcdoc = this.attrs.sandbox;
+    }
+    get srcdoc() {
+      return this.page;
+    }
     removeAttribute(k) {
       delete this.attrs[k];
     }
@@ -808,6 +816,10 @@ async function activityTrail() {
   env.change("artifact-version", "/tmp/artifacts/versions/release-v1.html");
   await settle();
   assert.match(env.el("frame-wrap").children[0].srcdoc, /saved version/);
+  // Set before srcdoc, or the page loads without it. No scripts in the preview.
+  const sandbox =
+    "allow-same-origin allow-popups allow-popups-to-escape-sandbox";
+  assert.equal(env.el("frame-wrap").children[0].sandboxAtSrcdoc, sandbox);
   assert.match(
     env.el("frame-wrap").children[0].srcdoc,
     /base href="http:\/\/127\.0\.0\.1:9876\/artifacts\/versions\/release-v1.html" target="_blank"/,
@@ -831,6 +843,17 @@ async function activityTrail() {
     assert.match(env.el("artifact-status").className, cls);
   }
   data["/api/library"].artifacts.Release.state = "live";
+  // A live preview that changes is sandboxed again.
+  env.change("artifact-version", "live");
+  await settle();
+  const first = env.el("frame-wrap").children[0];
+  data["/artifacts/live/Release.html"] = "next version";
+  env.timers.find((t) => t.ms === 2000).fn();
+  await settle();
+  const next = env.el("frame-wrap").children[0];
+  assert.notEqual(next, first);
+  assert.match(next.srcdoc, /next version/);
+  assert.equal(next.sandboxAtSrcdoc, sandbox);
   data["/api/runs"] = new Error("disconnected");
   env.timers.find((t) => t.ms === 1000).fn();
   await settle();
