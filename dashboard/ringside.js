@@ -23,7 +23,17 @@
     return null;
   };
   const bridge = window.ringsideNative;
+  const newActivity = (key, url) => ({
+    key,
+    url,
+    html: null,
+    views: new Map(),
+    open: new Map(),
+    details: new Map(),
+  });
   const state = {
+    features: [],
+    activity: newActivity("", ""),
     runs: [],
     artifacts: [],
     models: null,
@@ -254,6 +264,7 @@
       : "";
   }
   function renderRuns() {
+    retarget();
     renderConnection();
     const live = state.runs.filter((r) => r.state === "live");
     const needs = state.runs.reduce((sum, r) => sum + attention(r), 0);
@@ -333,7 +344,10 @@
         .map((r) => runButton(r, true))
         .join("") || '<p class="empty">Waiting for your next run.</p>',
     );
-    if (state.view === "logs") renderLogCheck();
+    if (state.view === "logs") {
+      renderLogCheck();
+      renderTrail();
+    }
   }
   function checkHTML(task) {
     const failed =
@@ -361,7 +375,7 @@
     );
     replace(
       $("task-inspector"),
-      `<p class="section-label">Selected task</p><h3>${esc(keyOf(task, run.tasks.indexOf(task)))}</h3>${ticketLine(task, "p")}${badge(`${label(task, run)}${attempts ? ` · attempt ${attempts}${task.max_attempts ? ` of ${task.max_attempts}` : ""}` : ""}`, k)}${checkHTML(task)}${k === "retry" ? '<p class="retry">This task is retrying. Its failed check stays visible.</p>' : ""}<p class="meta">${esc(task.engine || "Unknown harness")} · ${esc(task.model || "Model not reported")} · ${esc(duration(task.elapsed_s))}</p>${task.activity && ["working", "retry"].includes(k) ? `<p class="meta">${esc(task.activity)}</p>` : ""}<div class="inspector-actions"><button data-action="logs" data-focus="logs">View logs</button><button data-action="result" data-focus="result" ${result ? "" : "disabled"}>Open result</button></div><details data-detail="${esc(run.run_id)}:${esc(keyOf(task))}"><summary>Task brief &amp; check</summary><p>${esc(task.spec || task.spec_short || "No brief reported.")}</p><pre class="check-output">${esc(task.check || "No check reported.")}</pre>${task.verified ? `<p class="meta">${esc(task.verified)}</p>` : ""}</details>`,
+      `<p class="section-label">Selected task</p><h3>${esc(keyOf(task, run.tasks.indexOf(task)))}</h3>${ticketLine(task, "p")}${badge(`${label(task, run)}${attempts ? ` · attempt ${attempts}${task.max_attempts ? ` of ${task.max_attempts}` : ""}` : ""}`, k)}${checkHTML(task)}${k === "retry" ? '<p class="retry">This task is retrying. Its failed check stays visible.</p>' : ""}<p class="meta">${esc(task.engine || "Unknown harness")} · ${esc(task.model || "Model not reported")} · ${esc(duration(task.elapsed_s))}</p>${currentSteps(run, task) || (task.activity && ["working", "retry"].includes(k) ? `<p class="meta">${esc(task.activity)}</p>` : "")}<div class="inspector-actions"><button data-action="logs" data-focus="logs">View logs</button><button data-action="result" data-focus="result" ${result ? "" : "disabled"}>Open result</button></div><details data-detail="${esc(run.run_id)}:${esc(keyOf(task))}"><summary>Task brief &amp; check</summary><p>${esc(task.spec || task.spec_short || "No brief reported.")}</p><pre class="check-output">${esc(task.check || "No check reported.")}</pre>${task.verified ? `<p class="meta">${esc(task.verified)}</p>` : ""}</details>`,
     );
   }
   function showView(view) {
@@ -385,6 +399,7 @@
       state.logKey = "";
       state.logGeneration++;
     }
+    retarget();
   }
   function chooseRun(id) {
     state.runId = id;
@@ -1019,6 +1034,240 @@
     backgroundPoll();
     setInterval(backgroundPoll, 5 * 60 * 1000);
   }
+  // The activity trail: what the agent is doing, read from its transcript.
+  const VERBS = { said: "Said", ran: "Ran", read: "Read", edited: "Edited" };
+  const pad2 = (value) => String(value).padStart(2, "0");
+  const clockTime = (value) => {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime())
+      ? ""
+      : [d.getHours(), d.getMinutes(), d.getSeconds()].map(pad2).join(":");
+  };
+  const stepDuration = (seconds) => {
+    if (seconds === null || seconds === undefined) return "";
+    const s = Math.max(0, Math.floor(num(seconds)));
+    return s >= 3600
+      ? `${Math.floor(s / 3600)}h ${pad2(Math.floor((s % 3600) / 60))}m`
+      : s >= 60
+        ? `${Math.floor(s / 60)}m ${pad2(s % 60)}s`
+        : `${s}s`;
+  };
+  // A server names the features it has; the native window has no trail.
+  const activityOn = () => !bridge && state.features.includes("activity");
+  // Steps of the main transcript (agent "") or of one subagent, oldest first.
+  const stepsOf = (act, agent) =>
+    [...(act.views.get(agent)?.steps.values() || [])].sort(
+      (a, b) => a.seq - b.seq,
+    );
+  // One task is followed at a time; a change of task or view starts afresh.
+  function retarget() {
+    const on = activityOn();
+    let key = "",
+      runId = state.runId,
+      taskKey = state.taskKey;
+    if (state.view === "logs") key = `logs|${state.logKey}|${on}`;
+    else if (on && state.view === "runs" && !state.compact) {
+      const r = selectedRun(),
+        t = selectedTask(r);
+      if (
+        t &&
+        r.state === "live" &&
+        ["working", "retry"].includes(kind(t, r))
+      ) {
+        runId = r.run_id;
+        taskKey = keyOf(t, r.tasks.indexOf(t));
+        key = `runs|${runId}/${taskKey}`;
+      }
+    }
+    if (key === state.activity.key) return;
+    state.activity = newActivity(
+      key,
+      key && on
+        ? `/api/activity/${encodeURIComponent(runId)}/${encodeURIComponent(taskKey)}`
+        : "",
+    );
+    if (state.view === "logs") {
+      $("raw-log").open = !on;
+      renderTrail();
+    }
+    pollActivity();
+  }
+  function pollActivity() {
+    const act = state.activity;
+    if (!act.url) return;
+    const agents = new Set([""]);
+    for (const { from, id } of act.open.values()) {
+      const agent = act.views.get(from)?.steps.get(id)?.agent;
+      if (agent) agents.add(agent);
+    }
+    for (const agent of agents) fetchSteps(act, agent);
+  }
+  async function fetchSteps(act, agent) {
+    if (!act.views.has(agent))
+      act.views.set(agent, {
+        cursor: "",
+        steps: new Map(),
+        available: null,
+        others: 0,
+        busy: false,
+      });
+    const view = act.views.get(agent);
+    if (view.busy) return;
+    view.busy = true;
+    const query = [
+      view.cursor && `since=${encodeURIComponent(view.cursor)}`,
+      agent && `agent=${encodeURIComponent(agent)}`,
+    ]
+      .filter(Boolean)
+      .join("&");
+    let data;
+    try {
+      data = await request(query ? `${act.url}?${query}` : act.url);
+    } catch (_) {
+      return; // Keep the steps shown; the next poll tries again.
+    } finally {
+      view.busy = false;
+    }
+    if (act !== state.activity) return;
+    const steps = Array.isArray(data.steps) ? data.steps : [];
+    if (data.reset) view.steps.clear();
+    for (const step of steps) view.steps.set(step.id, step);
+    if (
+      !agent &&
+      state.view === "logs" &&
+      data.available === false &&
+      view.available !== false
+    )
+      $("raw-log").open = true;
+    view.cursor = data.cursor;
+    view.available = data.available;
+    view.others = num(data.other_sessions);
+    for (const step of steps)
+      if (act.open.has(`${agent}/${step.id}`)) loadDetail(act, agent, step.id);
+    if (state.view === "logs") renderTrail();
+    else renderRuns();
+  }
+  async function loadDetail(act, from, id) {
+    const key = `${from}/${id}`;
+    let detail;
+    try {
+      detail = await request(
+        `${act.url}?detail=${encodeURIComponent(id)}${from ? `&agent=${encodeURIComponent(from)}` : ""}`,
+      );
+    } catch (error) {
+      if (act.details.has(key)) return;
+      detail = { error: error.message };
+    }
+    if (act !== state.activity) return;
+    act.details.set(key, detail);
+    renderTrail(false);
+  }
+  function toggleStep(from, id) {
+    const act = state.activity,
+      key = `${from}/${id}`;
+    if (act.open.has(key)) act.open.delete(key);
+    else {
+      act.open.set(key, { from, id });
+      loadDetail(act, from, id);
+      const agent = act.views.get(from)?.steps.get(id)?.agent;
+      if (agent) fetchSteps(act, agent);
+    }
+    renderTrail(false);
+  }
+  function detailHTML(act, key) {
+    const detail = act.details.get(key);
+    if (!detail) return '<p class="meta step-detail">Loading…</p>';
+    if (detail.error)
+      return `<p class="meta step-detail">Could not load this step: ${esc(detail.error)}</p>`;
+    const box = (name, title, text) =>
+      text
+        ? `<p class="meta">${title}</p><pre class="check-output" tabindex="0" data-scroll="${name}:${esc(key)}" data-focus="${name}:${esc(key)}">${esc(text)}</pre>`
+        : "";
+    return `<div class="step-detail">${box("in", "Input", detail.input) + box("out", "Output", detail.output) || '<p class="meta">Nothing recorded yet.</p>'}</div>`;
+  }
+  function stepList(act, from, live, parents) {
+    return stepsOf(act, from)
+      .map((step) => {
+        const key = `${from}/${step.id}`,
+          open = act.open.has(key),
+          running = step.status === "running",
+          failed = step.status === "failed";
+        const outcome = running
+          ? live
+            ? "running..."
+            : "stopped"
+          : [failed ? "failed" : "", stepDuration(step.duration_s)]
+              .filter(Boolean)
+              .join(" · ");
+        const latest =
+          running && live && step.latest
+            ? `<span class="step-latest">${esc(step.latest)}</span>`
+            : "";
+        let body = "";
+        if (open) {
+          // A forked subagent's transcript can repeat the step that started it.
+          if (step.agent && !parents.includes(step.agent)) {
+            const view = act.views.get(step.agent);
+            body += `<div class="step-group">${stepList(act, step.agent, live, [...parents, step.agent]) || `<p class="meta">${view?.available === false ? "No steps from this subagent" : view?.available ? "No steps yet" : "Loading…"}</p>`}</div>`;
+          }
+          body += detailHTML(act, key);
+        }
+        return `<div class="step-row${failed ? " step-failed" : ""}"><button class="step" data-step="${esc(step.id)}" data-in="${esc(from)}" data-focus="step:${esc(key)}" aria-expanded="${open}"><span class="step-time">${esc(clockTime(step.time))}</span><span>${VERBS[step.kind] || ""}</span><span class="step-summary">${esc(step.kind === "said" ? `"${step.summary}"` : step.summary)}${latest}</span><span class="step-state">${esc(outcome)}</span></button>${body}</div>`;
+      })
+      .join("");
+  }
+  // follow: keep to the newest step unless the operator has scrolled up.
+  function renderTrail(follow = true) {
+    const act = state.activity,
+      main = act.views.get(""),
+      el = $("activity"),
+      note = $("activity-note"),
+      missing = main?.available === false;
+    el.hidden = !act.url || missing;
+    const text = !act.url
+      ? ""
+      : missing
+        ? "No activity trail for this run"
+        : main?.others
+          ? `Showing the newest of ${main.others + 1} sessions`
+          : "";
+    note.hidden = !text;
+    note.textContent = text;
+    if (el.hidden) return;
+    const live =
+      state.runs.find((r) => r.run_id === state.runId)?.state === "live";
+    const html =
+      stepList(act, "", live, []) ||
+      `<p class="empty">${main?.available ? "No steps yet." : "Loading activity…"}</p>`;
+    if (html === act.html) return;
+    const top = el.scrollTop,
+      atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+    const boxes = new Map(
+      [...el.querySelectorAll("[data-scroll]")].map((n) => [
+        n.dataset.scroll,
+        n.scrollTop,
+      ]),
+    );
+    replace(el, html);
+    act.html = html;
+    for (const n of el.querySelectorAll("[data-scroll]"))
+      n.scrollTop = boxes.get(n.dataset.scroll) || 0;
+    el.scrollTop = follow && atBottom ? el.scrollHeight : top;
+  }
+  // The side panel's line for a live run, plus any subagent still at work.
+  function currentSteps(run, task) {
+    const key = `runs|${run.run_id}/${keyOf(task, run.tasks.indexOf(task))}`;
+    if (state.activity.key !== key) return "";
+    const steps = stepsOf(state.activity, "");
+    const newest = steps[steps.length - 1];
+    return steps
+      .filter((s) => s === newest || (s.status === "running" && s.latest))
+      .map(
+        (s) =>
+          `<p class="meta current-step">${esc(s.status === "running" && s.latest ? `${s.summary}: ${s.latest}` : `${VERBS[s.kind] || ""} ${s.summary}`)}</p>`,
+      )
+      .join("");
+  }
   async function request(path, type = "json") {
     if (!path || !path.startsWith("/"))
       throw new Error("Invalid local resource");
@@ -1047,6 +1296,7 @@
       try {
         const payload = await request("/api/runs");
         state.hudRunsAvailable = true;
+        state.features = Array.isArray(payload.features) ? payload.features : [];
         applyRuns(payload);
         const update = payload.update;
         const k = JSON.stringify(update);
@@ -1154,6 +1404,8 @@
   document.addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
+    if (button.dataset.step !== undefined)
+      toggleStep(button.dataset.in, button.dataset.step);
     if (button.dataset.view) showView(button.dataset.view);
     if (button.dataset.run) chooseRun(button.dataset.run);
     if (button.dataset.task) {
@@ -1193,6 +1445,11 @@
         renderOutputs();
       }
     }
+  });
+  // A closed log has no height to follow, so opening it goes to the end.
+  $("raw-log").addEventListener("toggle", () => {
+    if ($("raw-log").open)
+      $("worker-log").scrollTop = $("worker-log").scrollHeight;
   });
   $("search").addEventListener("input", (e) => {
     state.search = e.target.value.trim().toLowerCase();
@@ -1295,6 +1552,9 @@
   setInterval(() => {
     if (state.refresh) fetchLibrary();
   }, 2000);
+  setInterval(() => {
+    if (state.refresh) pollActivity();
+  }, 3000);
   setInterval(() => {
     if (state.refresh && state.view === "models") fetchModels();
   }, 15000);

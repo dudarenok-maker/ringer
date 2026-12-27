@@ -9,10 +9,13 @@ import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import ringer  # noqa: E402
 import ringer_activity  # noqa: E402
 
 TASKDIR = "C:\\work\\.ringer\\task_1"
@@ -449,6 +452,79 @@ class ActivityTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertGreater(len(detail[key].encode()), 20 * 1024 - 4)
                 self.assertLessEqual(len(detail[key].encode()), 20 * 1024 + 40)
+
+
+class ActivityEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        env = unittest.mock.patch.dict(os.environ, {"RINGER_HOME": str(root / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+        state = root / "state"
+        (state / "runs").mkdir(parents=True)
+        taskdir = str(root / "work" / "task_1")
+        run = {"run_id": "run 1", "tasks": [{"key": "a/b", "taskdir": taskdir}]}
+        (state / "runs" / "run 1.json").write_text(json.dumps(run), encoding="utf-8")
+        # A state file outside runs/, for the traversal request to aim at.
+        outside = {"tasks": [{"key": "y", "taskdir": taskdir}]}
+        (root / "x.json").write_text(json.dumps(outside), encoding="utf-8")
+        folder = ringer_activity.transcript_dir(taskdir, root / "projects")
+        folder.mkdir(parents=True)
+        (folder / f"{SESSION}.jsonl").write_text(BASH + result_for("t1", "clean"), encoding="utf-8")
+        server = ringer.PersistentHudServer(state, preferred_port=0, open_viewer=False)
+        server.activity_root = root / "projects"
+        self.base = f"http://127.0.0.1:{server.start()}"
+        self.addCleanup(server.stop)
+
+    def get(self, path: str) -> dict:
+        with urlopen(self.base + path, timeout=5) as response:
+            self.assertEqual("no-store", response.headers["Cache-Control"])
+            return json.loads(response.read())
+
+    def assert_not_found(self, path: str) -> None:
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(self.base + path, timeout=5)
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(404, caught.exception.code)
+
+    def test_a_known_task_returns_its_steps_then_only_changes(self) -> None:
+        data = self.get("/api/activity/run%201/a%2Fb")
+        self.assertEqual((True, True, ["t1"]), (data["available"], data["reset"], [s["id"] for s in data["steps"]]))
+        later = self.get(f"/api/activity/run%201/a%2Fb?since={data['cursor']}")
+        self.assertEqual((False, []), (later["reset"], later["steps"]))
+
+    def test_detail_and_unknown_detail(self) -> None:
+        detail = self.get("/api/activity/run%201/a%2Fb?detail=t1")
+        self.assertEqual("clean", detail["output"])
+        self.assertIn("npm run typecheck", detail["input"])
+        self.assert_not_found("/api/activity/run%201/a%2Fb?detail=nope")
+        self.assert_not_found("/api/activity/run%201/a%2Fb?detail=t1&agent=nope")
+
+    def test_an_unknown_agent_is_unavailable(self) -> None:
+        self.assertFalse(self.get("/api/activity/run%201/a%2Fb?agent=nope")["available"])
+
+    def test_an_unknown_run_or_task_is_not_found(self) -> None:
+        for path in ("run%202/a%2Fb", "run%201/other", "run%201", "..%2f..%2fx/y", "..%2Fx/y"):
+            with self.subTest(path=path):
+                self.assert_not_found(f"/api/activity/{path}")
+
+    def test_the_request_cannot_choose_the_task_folder(self) -> None:
+        plain = self.get("/api/activity/run%201/a%2Fb")
+        forged = self.get("/api/activity/run%201/a%2Fb?taskdir=C:/other")
+        self.assertEqual(plain["steps"], forged["steps"])
+        self.assertTrue(forged["steps"])
+
+    def test_runs_advertise_the_activity_feature(self) -> None:
+        self.assertIn("activity", self.get("/api/runs")["features"])
+
+    def test_default_transcript_root_follows_the_claude_config_dir(self) -> None:
+        state = Path("state")
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "cfg"}):
+            self.assertEqual(Path("cfg") / "projects", ringer.PersistentHudServer(state).activity_root)
+            os.environ.pop("CLAUDE_CONFIG_DIR")
+            self.assertEqual(Path.home() / ".claude" / "projects", ringer.PersistentHudServer(state).activity_root)
 
 
 class SiblingImportTests(unittest.TestCase):

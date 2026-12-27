@@ -241,6 +241,317 @@ const data = {
   "/artifacts/versions/release-v1.html": "saved version",
   "/logs/release/redirect": "\x1b[31mraw <worker> log\x1b[0m",
 };
+// The activity trail under View logs, and the current step in the side panel.
+async function activityTrail() {
+  const step = (seq, id, kind, summary, extra = {}) => ({
+    id,
+    seq,
+    time: `2026-12-28T21:${20 + seq}:09.000Z`,
+    kind,
+    summary,
+    status: "ok",
+    duration_s: null,
+    agent: null,
+    latest: null,
+    ...extra,
+  });
+  const reply = (cursor, steps, extra = {}) => ({
+    available: true,
+    session: "s",
+    other_sessions: 0,
+    cursor,
+    reset: false,
+    steps,
+    ...extra,
+  });
+  const url = "/api/activity/r1/k%201";
+  const live = {
+    run_id: "r1",
+    run_name: "Trail",
+    state: "live",
+    started_at: now,
+    tasks: [{ key: "k 1", status: "running", activity: "brief excerpt" }],
+  };
+  const served = (features = ["activity"]) => ({
+    "/api/runs": { features, runs: [live] },
+    "/api/library": { artifacts: {} },
+    "/logs/r1/k%201": "raw log",
+    [url]: reply(
+      "c1",
+      [
+        step(4, "t1", "ran", "Commit the change", { status: "running" }),
+        step(1, "t0", "ran", "Typecheck", { duration_s: 601.4 }),
+        step(2, "bad", "ran", "Lint", { status: "failed", duration_s: 2 }),
+        step(3, 'x"><img src=x>', "said", "<img src=x onerror=alert(1)>"),
+      ],
+      { reset: true },
+    ),
+  });
+  const data = served();
+  const env = environment(data);
+  const trail = () => env.el("activity").innerHTML;
+  const rows = () => [...trail().matchAll(/<div class="step-row[^"]*">/g)];
+  const poll = async () => {
+    env.timers.find((t) => t.ms === 3000).fn();
+    await settle();
+  };
+  await settle();
+  // The side panel of a live run shows the current step, not the brief excerpt.
+  assert.match(env.el("task-inspector").innerHTML, /Ran Commit the change/);
+  assert.doesNotMatch(env.el("task-inspector").innerHTML, /brief excerpt/);
+  env.click({ action: "logs" });
+  await settle();
+  assert.equal(env.el("activity").hidden, false);
+  assert.equal(env.el("raw-log").open, false);
+  assert.equal(env.el("activity-note").hidden, true);
+  assert.match(trail(), /Typecheck/);
+  assert.match(trail(), /10m 01s/);
+  assert.match(trail(), /class="[^"]*step-failed/);
+  assert.match(trail(), /running\.\.\./);
+  assert.match(trail(), /&quot;&lt;img src=x onerror=alert\(1\)&gt;&quot;/);
+  assert.match(trail(), /data-step="x&quot;&gt;&lt;img src=x&gt;"/);
+  assert.doesNotMatch(trail(), /<img src=x/);
+  // Local time, oldest first.
+  const local = new Date("2026-12-28T21:21:09.000Z");
+  const pad = (n) => String(n).padStart(2, "0");
+  assert.ok(
+    trail().includes(
+      `${pad(local.getHours())}:${pad(local.getMinutes())}:${pad(local.getSeconds())}`,
+    ),
+  );
+  assert.ok(trail().indexOf("Typecheck") < trail().indexOf("Commit the change"));
+
+  // A selected step opens its detail.
+  data[`${url}?detail=t0`] = {
+    input: '{"command": "npm run typecheck"}',
+    output: "<img src=x> clean",
+  };
+  env.click({ step: "t0", in: "" });
+  await settle();
+  assert.match(trail(), /npm run typecheck/);
+  assert.match(trail(), /&lt;img src=x&gt; clean/);
+  assert.doesNotMatch(trail(), /<img src=x/);
+
+  // The next poll asks for changes only, merges them and keeps the detail open.
+  data[`${url}?since=c1`] = reply("c2", [
+    step(4, "t1", "ran", "Commit the change", { duration_s: 5 }),
+  ]);
+  await poll();
+  assert.equal(rows().length, 4);
+  assert.doesNotMatch(trail(), /running\.\.\./);
+  assert.match(trail(), /&lt;img src=x&gt; clean/);
+
+  // A failed poll keeps the steps, and the next one still runs.
+  data[`${url}?since=c2`] = new Error("offline");
+  await poll();
+  assert.equal(rows().length, 4);
+  // Reading further up stays put; at the bottom the trail follows.
+  const box = env.el("activity");
+  Object.assign(box, { scrollHeight: 500, clientHeight: 100, scrollTop: 0 });
+  data[`${url}?since=c2`] = reply("c3", [step(5, "t5", "read", "a.py")]);
+  await poll();
+  assert.equal(rows().length, 5);
+  assert.equal(box.scrollTop, 0);
+  box.scrollTop = 390;
+  data[`${url}?since=c3`] = reply("c4", [step(6, "t6", "edited", "b.py")]);
+  await poll();
+  assert.equal(box.scrollTop, 500);
+  // A detail box keeps its own scroll position through a re-render.
+  const detailBox = { dataset: { scroll: "out:/t0" }, scrollTop: 42 };
+  box.querySelectorAll = (selector) =>
+    selector === "[data-scroll]" ? [detailBox] : [];
+  data[`${url}?since=c4`] = reply("c5", [step(7, "t7", "read", "c.py")]);
+  const before = trail();
+  Object.defineProperty(box, "innerHTML", {
+    configurable: true,
+    get() {
+      return this.html ?? before;
+    },
+    set(value) {
+      this.html = value;
+      detailBox.scrollTop = 0;
+    },
+  });
+  await poll();
+  assert.equal(detailBox.scrollTop, 42);
+  // Opening the raw log lands at its end.
+  env.el("worker-log").scrollHeight = 900;
+  env.el("raw-log").open = true;
+  env.el("raw-log").events.toggle();
+  assert.equal(env.el("worker-log").scrollTop, 900);
+
+  // Subagent steps are grouped under the step that started them.
+  // A reset (a newer session, say) replaces the steps.
+  data[`${url}?since=c5`] = reply(
+    "c6",
+    [
+      step(8, "ag", "other", "Review the diff", {
+        status: "running",
+        agent: "aa",
+        latest: "Read diff.patch",
+      }),
+      step(9, "after", "said", "Waiting for the review"),
+    ],
+    { reset: true },
+  );
+  await poll();
+  assert.equal(rows().length, 2);
+  assert.match(trail(), /Review the diff[\s\S]*Read diff\.patch/);
+  data[`${url}?agent=aa`] = reply(
+    "a1",
+    [step(1, "s1", "read", "diff.patch", { status: "running" })],
+    { reset: true },
+  );
+  data[`${url}?detail=ag`] = { input: "review prompt", output: "" };
+  env.click({ step: "ag", in: "" });
+  await settle();
+  assert.match(trail(), /step-group[\s\S]*data-step="s1" data-in="aa"/);
+  assert.match(trail(), /review prompt/);
+  data[`${url}?since=c6`] = reply("c6", []);
+  data[`${url}?since=a1&agent=aa`] = reply("a2", [
+    step(2, "s2", "ran", "Run the tests"),
+  ]);
+  await poll();
+  assert.match(trail(), /step-group[\s\S]*diff\.patch[\s\S]*Run the tests/);
+  data[`${url}?detail=s1&agent=aa`] = { input: "sub input", output: "" };
+  env.click({ step: "s1", in: "aa" });
+  await settle();
+  assert.match(trail(), /sub input/);
+  // The side panel adds what a running subagent is doing.
+  env.el("back-to-run").onclick();
+  data[url] = reply(
+    "d1",
+    [
+      step(8, "ag", "other", "Review the diff", {
+        status: "running",
+        agent: "aa",
+        latest: "Read diff.patch",
+      }),
+      step(9, "after", "said", "Waiting for the review"),
+    ],
+    { reset: true },
+  );
+  await settle();
+  env.click({ view: "models" });
+  env.click({ view: "runs" });
+  env.timers.find((t) => t.ms === 1000).fn();
+  await settle();
+  const panel = env.el("task-inspector").innerHTML;
+  assert.match(panel, /Waiting for the review/);
+  assert.match(panel, /Review the diff: Read diff\.patch/);
+
+  // An answer that arrives after the operator left is dropped.
+  let answer;
+  data[url] = new Promise((resolve) => (answer = resolve));
+  env.click({ action: "logs" });
+  env.el("back-to-run").onclick();
+  data[url] = reply("e1", [step(1, "new", "ran", "Fresh view")], {
+    reset: true,
+  });
+  env.click({ action: "logs" });
+  await settle();
+  answer({
+    ...reply("e0", [step(2, "old", "ran", "Stale answer")]),
+    available: false,
+  });
+  await settle();
+  assert.match(trail(), /Fresh view/);
+  assert.doesNotMatch(trail(), /Stale answer/);
+  assert.equal(env.el("raw-log").open, false);
+
+  // A run that is no longer live has no running steps, subagents included.
+  env.el("back-to-run").onclick();
+  data[url] = reply(
+    "f1",
+    [
+      step(1, "t1", "ran", "Commit the change", { status: "running" }),
+      step(2, "ag", "other", "Review the diff", {
+        status: "running",
+        agent: "aa",
+        latest: "Read diff.patch",
+      }),
+    ],
+    { reset: true, other_sessions: 1 },
+  );
+  data[`${url}?agent=aa`] = reply(
+    "a1",
+    [step(1, "s1", "read", "diff.patch", { status: "running" })],
+    { reset: true },
+  );
+  env.click({ action: "logs" });
+  await settle();
+  env.click({ step: "ag", in: "" });
+  await settle();
+  assert.equal(
+    env.el("activity-note").textContent,
+    "Showing the newest of 2 sessions",
+  );
+  assert.equal(env.el("activity-note").hidden, false);
+  data["/api/runs"] = {
+    features: ["activity"],
+    runs: [{ ...live, state: "died" }],
+  };
+  env.timers.find((t) => t.ms === 1000).fn();
+  await settle();
+  assert.equal((trail().match(/>stopped</g) || []).length, 3);
+  assert.doesNotMatch(trail(), /running\.\.\.|step-latest/);
+
+  // No transcript: say so and open the raw log, once.
+  const bare = served();
+  bare[url] = {
+    available: false,
+    session: "",
+    other_sessions: 0,
+    cursor: "",
+    reset: true,
+    steps: [],
+  };
+  const none = environment(bare);
+  await settle();
+  assert.match(none.el("task-inspector").innerHTML, /brief excerpt/);
+  none.click({ action: "logs" });
+  await settle();
+  assert.equal(
+    none.el("activity-note").textContent,
+    "No activity trail for this run",
+  );
+  assert.equal(none.el("activity").hidden, true);
+  assert.equal(none.el("raw-log").open, true);
+  none.el("raw-log").open = false;
+  none.timers.find((t) => t.ms === 3000).fn();
+  await settle();
+  assert.equal(none.el("raw-log").open, false);
+
+  // Only a live task is followed from the runs page.
+  const done = served();
+  done["/api/runs"] = {
+    features: ["activity"],
+    runs: [{ ...live, state: "finished" }],
+  };
+  const idle = environment(done);
+  await settle();
+  idle.timers.find((t) => t.ms === 3000).fn();
+  await settle();
+  assert.ok(!idle.calls.some((c) => String(c).includes("/api/activity")));
+
+  // An older server, or the native window: raw log only, no activity calls.
+  for (const [payload, native] of [
+    [served([]), false],
+    [served(), true],
+  ]) {
+    const off = environment(payload, native);
+    if (native) off.nativeRuns();
+    await settle();
+    off.click({ action: "logs" });
+    await settle();
+    off.timers.find((t) => t.ms === 3000).fn();
+    await settle();
+    assert.equal(off.el("activity").hidden, true);
+    assert.equal(off.el("activity-note").hidden, true);
+    assert.equal(off.el("raw-log").open, true);
+    assert.ok(!off.calls.some((c) => String(c).includes("/api/activity")));
+  }
+}
 (async () => {
   const env = environment(data);
   await settle();
@@ -448,8 +759,9 @@ const data = {
   assert.match(tickets.el("run-picker").innerHTML, /#6512/);
   assert.doesNotMatch(tickets.el("run-picker").innerHTML, /Release|no ticket/);
   assert.match(tickets.el("task-table").innerHTML, /data-task="oe-heartbeat/);
+  await activityTrail();
   console.log(
-    "PASS: ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
+    "PASS: activity trail, ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
   );
 })().catch((error) => {
   console.error(error);

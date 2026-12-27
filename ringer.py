@@ -5841,7 +5841,8 @@ def run_state_path_for_id(state_dir: Path, run_id: str) -> Path | None:
     return candidate
 
 
-def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | None:
+def hud_task_record(state_dir: Path, run_id: str, task_key: str) -> dict[str, Any] | None:
+    """The recorded state of one task of one run."""
     state_path = run_state_path_for_id(state_dir, run_id)
     if state_path is None:
         return None
@@ -5850,14 +5851,21 @@ def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | Non
     if not isinstance(tasks, list):
         return None
     for task in tasks:
-        if not isinstance(task, dict) or task.get("key") != task_key:
-            continue
-        log_path = task.get("log_path")
-        if isinstance(log_path, str) and log_path:
-            return Path(log_path).expanduser()
-        taskdir = task.get("taskdir")
-        if isinstance(taskdir, str) and taskdir:
-            return Path(taskdir).expanduser() / "worker.log"
+        if isinstance(task, dict) and task.get("key") == task_key:
+            return task
+    return None
+
+
+def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | None:
+    task = hud_task_record(state_dir, run_id, task_key)
+    if task is None:
+        return None
+    log_path = task.get("log_path")
+    if isinstance(log_path, str) and log_path:
+        return Path(log_path).expanduser()
+    taskdir = task.get("taskdir")
+    if isinstance(taskdir, str) and taskdir:
+        return Path(taskdir).expanduser() / "worker.log"
     return None
 
 
@@ -5946,12 +5954,15 @@ class PersistentHudServer:
         self.model_notes_path: Path | None = None
         self.update_status: dict[str, Any] | None = None
         self.last_viewer_ping: float | None = None
+        # Claude Code's transcripts, where the activity trail comes from.
+        self.activity_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
 
     def start(self) -> int:
         state_dir = self.state_dir
         artifact_root = artifacts_dir(state_dir)
         preferred_port = self.preferred_port
         server_ref = self
+        activity = ActivityStore(self.activity_root)
 
         class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
@@ -5999,6 +6010,8 @@ class PersistentHudServer:
                             "runs": scan_hud_run_states(state_dir),
                             "active": read_active_runs_file(),
                             "update": server_ref.update_status,
+                            # The page shows a feature only if the server names it here.
+                            "features": ["activity"],
                         },
                     )
                     return
@@ -6082,6 +6095,30 @@ class PersistentHudServer:
                 if path.startswith("/artifacts/"):
                     if not serve_artifact_path(self, artifact_root, path):
                         send_error_safe(self, HTTPStatus.NOT_FOUND)
+                    return
+                if path.startswith("/api/activity/"):
+                    run_id_raw, _, task_key_raw = path[len("/api/activity/") :].partition("/")
+                    task = hud_task_record(
+                        state_dir, urllib.parse.unquote(run_id_raw), urllib.parse.unquote(task_key_raw)
+                    )
+                    if task is None:
+                        send_error_safe(self, HTTPStatus.NOT_FOUND)
+                        return
+                    # The folder comes from the run's recorded state, never from the request.
+                    taskdir = task.get("taskdir")
+                    taskdir = str(Path(taskdir).expanduser()) if isinstance(taskdir, str) and taskdir else ""
+                    params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    agent = (params.get("agent") or [""])[0]
+                    step_id = (params.get("detail") or [""])[0]
+                    if not step_id:
+                        since = (params.get("since") or [""])[0]
+                        send_json_response(self, activity.steps(taskdir, since=since, agent=agent))
+                        return
+                    detail = activity.detail(taskdir, step_id, agent=agent)
+                    if detail is None:
+                        send_error_safe(self, HTTPStatus.NOT_FOUND)
+                    else:
+                        send_json_response(self, detail)
                     return
                 if path.startswith("/logs/"):
                     relative = path[len("/logs/") :]

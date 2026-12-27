@@ -625,6 +625,61 @@ h3 {
     Consolas,
     monospace;
 }
+.activity {
+  max-height: 65vh;
+  overflow: auto;
+  padding: 8px 0;
+}
+.step-row .step {
+  display: grid;
+  grid-template-columns: 62px 46px minmax(0, 1fr) auto;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border-radius: 0;
+  padding: 6px 16px;
+}
+.step-row .step:hover {
+  background: var(--raised);
+}
+.step-row .step:focus-visible {
+  outline-offset: -2px;
+}
+.step-time,
+.step-state {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.step-summary {
+  overflow-wrap: anywhere;
+}
+.step-latest {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+.step-failed > .step,
+.step-failed > .step span {
+  color: var(--red);
+}
+.step-group {
+  margin-left: 24px;
+  border-left: 2px solid var(--line);
+}
+.step-group > p,
+.step-detail {
+  padding: 4px 16px;
+}
+#activity-note,
+#raw-log {
+  margin-top: 12px;
+}
+#raw-log summary {
+  cursor: pointer;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
 #logs-panel h2 {
   font-size: 18px;
   margin: 22px 0 12px;
