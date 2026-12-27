@@ -11,13 +11,15 @@ import re
 import secrets
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 DETAIL_LIMIT_BYTES = 20 * 1024
 SUMMARY_LIMIT = 200
+# Bytes of a transcript's start compared to notice that it was replaced.
+HEAD_BYTES = 4096
 AGENT_TOOLS = ("Agent", "Task")
 ASYNC_LAUNCH = "Async agent launched successfully"
 
@@ -34,6 +36,10 @@ TOOL_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "Agent": ("other", ("description",)),
     "Task": ("other", ("description",)),
 }
+
+
+# Verbs for a running subagent's newest step; kind "other" is the bare summary.
+LATEST_VERBS = {"said": "Said", "ran": "Ran", "read": "Read", "edited": "Edited"}
 
 
 def transcript_dir(taskdir: str, projects_root: Path) -> Path:
@@ -71,12 +77,12 @@ def _result_text(content: object) -> str:
     )
 
 
-def _read_meta(path: Path) -> dict[str, Any]:
+def _read_meta(path: Path) -> dict[str, Any] | None:
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
-        return {}
-    return meta if isinstance(meta, dict) else {}
+        return None
+    return meta if isinstance(meta, dict) else None
 
 
 @dataclass
@@ -122,6 +128,8 @@ class _Parser:
 
     def _reset(self) -> None:
         self.offset = 0
+        self.head = b""
+        self.inode: int | None = None
         self.steps: dict[str, _Step] = {}
         # Cursors older than this revision were issued against other content.
         self.base = self._tick()
@@ -130,18 +138,24 @@ class _Parser:
 
     def refresh(self) -> None:
         try:
-            size = self.path.stat().st_size
-            if size < self.offset:
+            stat = self.path.stat()
+            if stat.st_size < self.offset or self.inode not in (None, stat.st_ino):
                 self._reset()
-            if size == self.offset:
+            self.inode = stat.st_ino
+            if stat.st_size == self.offset:
                 return
             with self.path.open("rb") as handle:
+                # Only consumed bytes are compared, so a growing file always matches.
+                if handle.read(len(self.head)) != self.head:
+                    self._reset()
+                    self.inode = stat.st_ino
                 handle.seek(self.offset)
                 data = handle.read()
         except OSError:
             return
         end = data.rfind(b"\n") + 1
         self.offset += end
+        self.head += data[:end][: HEAD_BYTES - len(self.head)]
         for line in data[:end].split(b"\n"):
             try:
                 self._record(json.loads(line))
@@ -227,14 +241,21 @@ class _Parser:
             step.duration_s = round(max(0.0, at - step.at), 3)
 
 
+@dataclass
+class _Session:
+    """One main transcript and its subagents, kept or dropped together."""
+
+    parsers: dict[Path, _Parser] = field(default_factory=dict)
+    metas: dict[Path, dict[str, Any]] = field(default_factory=dict)  # last readable
+
+
 class ActivityStore:
     def __init__(self, projects_root: Path, max_parsers: int = 64) -> None:
         self.projects_root = Path(projects_root)
         self.max_parsers = max_parsers
         self._id = secrets.token_hex(4)
         self._rev = 0
-        self._parsers: OrderedDict[Path, _Parser] = OrderedDict()
-        self._used: set[Path] = set()
+        self._sessions: OrderedDict[Path, _Session] = OrderedDict()  # by main path
         self._lock = threading.Lock()
 
     def steps(self, taskdir: str, *, since: str = "", agent: str = "") -> dict[str, Any]:
@@ -273,22 +294,28 @@ class ActivityStore:
             return None
         mains: list[tuple[int, str, Path]] = []
         try:
-            for path in transcript_dir(taskdir, self.projects_root).iterdir():
+            paths = list(transcript_dir(taskdir, self.projects_root).iterdir())
+        except (OSError, ValueError):
+            paths = []
+        for path in paths:
+            try:
                 if path.suffix == ".jsonl" and path.is_file():
                     mains.append((path.stat().st_mtime_ns, path.name, path))
-        except (OSError, ValueError):
-            pass
+            except OSError:
+                continue
         if not mains:
             return None
         main = max(mains)[2]
         subagents = self._subagents(main)
         if agent and agent not in subagents:
             return None
-        self._used = set()
-        parser = self._parser(subagents[agent] if agent else main)
-        self._link(parser, subagents)
-        while len(self._parsers) > max(self.max_parsers, len(self._used)):
-            self._parsers.popitem(last=False)
+        session = self._sessions.setdefault(main, _Session())
+        self._sessions.move_to_end(main)
+        parser = self._parser(session, subagents[agent] if agent else main)
+        self._link(session, parser, subagents)
+        # The session just viewed stays whole, even if it alone is over the budget.
+        while len(self._sessions) > 1 and sum(len(s.parsers) for s in self._sessions.values()) > self.max_parsers:
+            self._sessions.popitem(last=False)
         return parser, main.stem, len(mains) - 1
 
     def _subagents(self, main: Path) -> dict[str, Path]:
@@ -301,20 +328,22 @@ class ActivityStore:
         except OSError:
             return {}
 
-    def _parser(self, path: Path) -> _Parser:
-        parser = self._parsers.get(path)
+    def _parser(self, session: _Session, path: Path) -> _Parser:
+        parser = session.parsers.get(path)
         if parser is None:
-            parser = self._parsers[path] = _Parser(path, self._tick)
-        self._parsers.move_to_end(path)
-        self._used.add(path)
+            parser = session.parsers[path] = _Parser(path, self._tick)
         parser.refresh()
         return parser
 
-    def _link(self, parser: _Parser, subagents: dict[str, Path]) -> None:
+    def _link(self, session: _Session, parser: _Parser, subagents: dict[str, Path]) -> None:
         """Attach each subagent to the step that started it."""
         launched: dict[str, tuple[str, Path, bool]] = {}
         for agent, path in subagents.items():
             meta = _read_meta(path.with_suffix(".meta.json"))
+            if meta is None:  # missing, or caught half written
+                meta = session.metas.get(path, {})
+            else:
+                session.metas[path] = meta
             step_id = meta.get("toolUseId")
             if isinstance(step_id, str):
                 launched[step_id] = (agent, path, meta.get("finished") is True)
@@ -324,13 +353,15 @@ class ActivityStore:
             status, duration_s, agent_id, latest = step.status, step.duration_s, None, None
             if step.id in launched:
                 agent_id, path, finished = launched[step.id]
-                sub = self._parser(path)
+                sub = self._parser(session, path)
                 finished = finished or sub.ended
                 if step.background and finished:
                     status = "ok"
                 if status == "running":
                     newest = next(reversed(sub.steps.values()), None)
-                    latest = newest.summary if newest else None
+                    if newest:
+                        verb = LATEST_VERBS.get(newest.kind)
+                        latest = f"{verb} {newest.summary}" if verb else newest.summary
                 elif finished and sub.last_at is not None and step.at is not None:
                     duration_s = round(max(0.0, sub.last_at - step.at), 3)
             shown = (status, duration_s, agent_id, latest)

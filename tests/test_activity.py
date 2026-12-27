@@ -137,13 +137,15 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual([], [name for name in opened if name.endswith(".jsonl")])
 
     def test_only_appended_bytes_are_read(self) -> None:
-        self.append(BASH)
+        head = rec("assistant", "21:00:00", call("h", "Read", file_path="h"), pad="x" * 8192)
+        self.append(head + BASH)
         self.steps()
         # Overwriting already-consumed bytes in place must go unnoticed.
         with self.main.open("r+b") as handle:
+            handle.seek(len(head))
             handle.write(b"#" * (len(BASH) - 1))
         self.append(result_for("t1"))
-        self.assertEqual([("t1", "ok")], [(s["id"], s["status"]) for s in self.steps()])
+        self.assertEqual([("h", "running"), ("t1", "ok")], [(s["id"], s["status"]) for s in self.steps()])
 
     def test_unknown_and_malformed_records_are_skipped(self) -> None:
         deep = "[" * 100_000 + "\n"
@@ -269,7 +271,7 @@ class ActivityTests(unittest.TestCase):
     def test_background_subagent_runs_until_its_own_transcript_ends(self) -> None:
         self.launch_background_agent()
         s = self.step("t2")
-        self.assertEqual(("running", "aa", "a.py"), (s["status"], s["agent"], s["latest"]))
+        self.assertEqual(("running", "aa", "Read a.py"), (s["status"], s["agent"], s["latest"]))
         cursor = self.store.steps(TASKDIR)["cursor"]
         self.finish_subagent("aa")
         changed = self.steps(since=cursor)
@@ -280,7 +282,7 @@ class ActivityTests(unittest.TestCase):
         path = self.launch_background_agent()
         cursor = self.store.steps(TASKDIR)["cursor"]
         self.append(rec("assistant", "21:22:00", call("s2", "Bash", command="make")), path)
-        self.assertEqual([("t2", "make")], [(s["id"], s["latest"]) for s in self.steps(since=cursor)])
+        self.assertEqual([("t2", "Ran make")], [(s["id"], s["latest"]) for s in self.steps(since=cursor)])
 
     def test_subagent_ends_on_end_turn_unless_something_follows(self) -> None:
         path = self.launch_background_agent()
@@ -290,7 +292,7 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(("ok", None, 180.0), (s["status"], s["latest"], s["duration_s"]))
         self.append(rec("user", "21:24:00", text("one more thing")), path)
         s = self.step("t2")
-        self.assertEqual(("running", "Report"), (s["status"], s["latest"]))
+        self.assertEqual(("running", "Said Report"), (s["status"], s["latest"]))
 
     def test_foreground_agent_takes_its_result(self) -> None:
         self.append(rec("assistant", "21:20:00", call("t2", "Task", description="Review")))
@@ -327,8 +329,110 @@ class ActivityTests(unittest.TestCase):
         for body in ("{half", "[1]", json.dumps({"toolUseId": ["t2"]})):
             with self.subTest(body=body):
                 meta.write_text(body, encoding="utf-8")
-                s = self.step("t2")
+                s = ringer_activity.ActivityStore(self.projects).steps(TASKDIR)["steps"][0]
                 self.assertEqual(("running", None), (s["status"], s["agent"]))
+
+    def test_half_written_meta_keeps_the_last_good_one(self) -> None:
+        path = self.launch_background_agent()
+        self.finish_subagent("aa")
+        first = self.store.steps(TASKDIR)
+        meta = path.with_suffix(".meta.json")
+        for body in ("{half", "[1]", None):
+            with self.subTest(body=body):
+                meta.unlink() if body is None else meta.write_text(body, encoding="utf-8")
+                data = self.store.steps(TASKDIR, since=first["cursor"])
+                self.assertEqual((False, []), (data["reset"], data["steps"]))
+                self.assertEqual(("ok", "aa"), (self.step("t2")["status"], self.step("t2")["agent"]))
+
+    def three_agents(self) -> None:
+        for number, agent in enumerate(("aa", "bb", "cc")):
+            self.append(rec("assistant", f"21:20:0{number}", call(f"g{number}", "Agent", description=agent)))
+            self.subagent(agent, f"g{number}", rec("assistant", "21:21:00", call(f"s-{agent}", "Read", file_path="f")))
+
+    def test_an_agent_view_does_not_evict_its_own_session(self) -> None:
+        store = ringer_activity.ActivityStore(self.projects, max_parsers=2)
+        self.three_agents()
+        cursor = store.steps(TASKDIR)["cursor"]
+        store.steps(TASKDIR, agent="aa")
+        again = store.steps(TASKDIR, since=cursor)
+        self.assertEqual((False, []), (again["reset"], again["steps"]))
+
+    def test_the_older_session_is_evicted_once_over_the_budget(self) -> None:
+        self.three_agents()
+        other = ringer_activity.transcript_dir("other", self.projects)
+        other.mkdir()
+        self.append(BASH, other / "s.jsonl")
+        for budget, evicted in ((5, False), (4, True)):
+            with self.subTest(budget=budget):
+                store = ringer_activity.ActivityStore(self.projects, max_parsers=budget)
+                first = store.steps(TASKDIR)["cursor"]
+                second = store.steps("other")["cursor"]
+                self.assertFalse(store.steps("other", since=second)["reset"])
+                self.assertEqual(evicted, store.steps(TASKDIR, since=first)["reset"])
+
+    def test_a_file_rewritten_longer_in_place_resets(self) -> None:
+        self.append(BASH)
+        cursor = self.store.steps(TASKDIR)["cursor"]
+        with self.main.open("r+b") as handle:
+            handle.write("".join(
+                rec("assistant", f"22:00:0{n}", call(f"n{n}", "Read", file_path="n")) for n in range(3)
+            ).encode())
+        data = self.store.steps(TASKDIR, since=cursor)
+        self.assertEqual((True, ["n0", "n1", "n2"]), (data["reset"], [s["id"] for s in data["steps"]]))
+
+    def test_a_file_replaced_by_a_longer_one_with_the_same_head_resets(self) -> None:
+        head = rec("assistant", "21:00:00", call("h", "Read", file_path="h"), pad="x" * 8192)
+        self.append(head + BASH)
+        cursor = self.store.steps(TASKDIR)["cursor"]
+        other = self.folder / "next.tmp"
+        self.append(head + BASH.replace("t1", "t5") + BASH.replace("t1", "t6"), other)
+        os.replace(other, self.main)
+        data = self.store.steps(TASKDIR, since=cursor)
+        self.assertEqual((True, ["h", "t5", "t6"]), (data["reset"], [s["id"] for s in data["steps"]]))
+
+    def test_a_short_file_still_growing_does_not_reset(self) -> None:
+        self.append(BASH)
+        cursor = self.store.steps(TASKDIR)["cursor"]
+        for piece in (BASH.replace("t1", "t5"), "{", '"type": 1}\n'):
+            self.append(piece)
+            data = self.store.steps(TASKDIR, since=cursor)
+            self.assertFalse(data["reset"])
+            cursor = data["cursor"]
+
+    def test_one_unreadable_transcript_does_not_hide_the_others(self) -> None:
+        self.append(BASH, self.folder / "0bad.jsonl")
+        self.append(BASH)
+        real_stat = Path.stat
+
+        def stat(path: Path, *args: object, **kwargs: object):
+            if path.name == "0bad.jsonl":
+                raise PermissionError(path.name)
+            return real_stat(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "stat", stat):
+            data = self.store.steps(TASKDIR)
+        self.assertEqual((True, SESSION, 0), (data["available"], data["session"], data["other_sessions"]))
+
+    def test_two_cursors_on_one_store_are_independent(self) -> None:
+        self.append(BASH)
+        early = self.store.steps(TASKDIR)["cursor"]
+        self.append(rec("assistant", "21:21:00", call("t5", "Read", file_path="f")))
+        late = self.store.steps(TASKDIR)["cursor"]
+        self.append(result_for("t1"))
+        self.assertEqual(["t1"], [s["id"] for s in self.steps(since=late)])
+        self.assertEqual(["t1", "t5"], [s["id"] for s in self.steps(since=early)])
+        self.assertEqual(["t1"], [s["id"] for s in self.steps(since=late)])
+
+    def test_a_read_split_inside_a_multi_byte_character(self) -> None:
+        record = {"type": "assistant", "uuid": "u", "message": {"content": [text("caf\u00e9 ready")]}}
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        split = line.index("\u00e9".encode("utf-8")) + 1
+        with self.main.open("ab") as handle:
+            handle.write(line[:split])
+        self.assertEqual([], self.steps())
+        with self.main.open("ab") as handle:
+            handle.write(line[split:])
+        self.assertEqual(["caf\u00e9 ready"], [s["summary"] for s in self.steps()])
 
     def test_detail_returns_input_and_output(self) -> None:
         self.append(BASH + result_for("t1", [text("line one"), {"type": "image"}, text("line two")]))
