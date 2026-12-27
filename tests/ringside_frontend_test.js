@@ -767,7 +767,64 @@ async function activityTrail() {
     assert.ok(!off.calls.some((c) => String(c).includes("/api/activity")));
   }
 }
+// The per-run dashboard's artifact frame: its own functions, a recording frame.
+function dashboardArtifactFrame() {
+  const page = fs.readFileSync(
+    path.join(__dirname, "../dashboard/dashboard.html"),
+    "utf8",
+  );
+  const code = page.slice(
+    page.indexOf("function stripMetaRefresh"),
+    page.indexOf("async function artifactServerResponds"),
+  );
+  const attrs = {};
+  // The sandbox in force each time the frame was given something to load.
+  const loads = [];
+  const load = (kind, value) =>
+    loads.push({ kind, value, sandbox: attrs.sandbox });
+  const frame = {
+    setAttribute(name, value) {
+      attrs[name] = value;
+      if (name === "src") load("src", value);
+    },
+    removeAttribute(name) {
+      delete attrs[name];
+    },
+    set srcdoc(value) {
+      load("srcdoc", value);
+    },
+    addEventListener() {},
+  };
+  const context = {
+    IS_TAURI: false,
+    INLINE_FRAME_ATTR: "srcdoc",
+    lastArtifactPath: null,
+    displayedArtifactHtml: null,
+    displayedArtifactSrc: null,
+    artifactFrameWrap: { querySelector: () => frame },
+    Date,
+  };
+  vm.runInNewContext(code, context);
+  const sandbox =
+    "allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads";
+  const rule = `<meta http-equiv="Content-Security-Policy" content="script-src 'none'">`;
+  context.showArtifactHtml("a", "<!doctype html><script>bad()</script>");
+  context.showArtifactFrameHref("a", "/artifacts/live/a.html");
+  context.showArtifactHtml("a", "<script>bad()</script>");
+  assert.deepEqual(loads, [
+    {
+      kind: "srcdoc",
+      value: `<!doctype html>${rule}<script>bad()</script>`,
+      sandbox,
+    },
+    // The live page keeps its scripts and meta refresh; its header isolates it.
+    { kind: "src", value: "/artifacts/live/a.html", sandbox: undefined },
+    { kind: "srcdoc", value: `${rule}<script>bad()</script>`, sandbox },
+  ]);
+}
+
 (async () => {
+  dashboardArtifactFrame();
   const env = environment(data);
   await settle();
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);
