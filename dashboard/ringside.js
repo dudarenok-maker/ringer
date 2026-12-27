@@ -81,6 +81,45 @@
   };
   const keyOf = (task, i = 0) =>
     String(task.key || task.task_key || `task-${i + 1}`);
+  // Open Engine launches one run per ticket under one shared run name; only the
+  // task's check command says which ticket it is.
+  function ticketOf(task) {
+    const check = String(task?.check || "");
+    if (!check.includes("oe-check-result.py")) return null;
+    const arg = (pattern) => check.match(pattern)?.[1] || null;
+    return {
+      repo: arg(/--repo\s+"?([\w.-]+\/[\w.-]+)"?(?=\s|$)/),
+      issue: arg(/--issue\s+"?([1-9]\d*)"?(?=\s|$)/),
+      engine:
+        arg(/--engine\s+"?([^\s"]+)/) ||
+        String(task.engine || "Unknown harness"),
+    };
+  }
+  const ticketText = (ticket) =>
+    `${ticket.issue ? `#${ticket.issue}` : "no ticket"} - ${ticket.engine}`;
+  const ticketTask = (run) => run?.tasks.find((t) => ticketOf(t));
+  function runLabel(run) {
+    const ticket = ticketOf(ticketTask(run));
+    return ticket ? ticketText(ticket) : run.run_name;
+  }
+  function ticketLink(task) {
+    const ticket = ticketOf(task);
+    if (!ticket) return "";
+    const text = esc(ticketText(ticket));
+    return ticket.repo && ticket.issue
+      ? `<a data-focus="ticket:${ticket.issue}" href="https://github.com/${esc(ticket.repo)}/issues/${ticket.issue}" target="_blank" rel="noopener">${text}</a>`
+      : text;
+  }
+  // A wrapped ticket link, or nothing at all for other tasks.
+  const ticketLine = (task, tag) => {
+    const link = ticketLink(task);
+    return link && `<${tag} class="meta">${link}</${tag}>`;
+  };
+  const runHeading = (run) => ticketLink(ticketTask(run)) || esc(run.run_name);
+  const taskText = (task, i) => {
+    const issue = ticketOf(task)?.issue;
+    return `${keyOf(task, i)} ${task.model || ""} ${task.spec_short || ""} ${issue ? `#${issue}` : ""}`;
+  };
   function kind(task, run) {
     const s = String(task.status || task.state || "").toLowerCase();
     if (s === "retrying" || s === "redoing")
@@ -165,7 +204,7 @@
   }
   const matches = (run, search) =>
     !search ||
-    `${run.run_name} ${run.identity || ""} ${run.tasks.map((t) => `${keyOf(t)} ${t.model || ""} ${t.spec_short || ""}`).join(" ")}`
+    `${run.run_name} ${run.identity || ""} ${run.tasks.map((t) => taskText(t)).join(" ")}`
       .toLowerCase()
       .includes(search);
   const visibleRuns = () => state.runs.filter((r) => matches(r, state.search));
@@ -175,9 +214,7 @@
     !state.search || run.run_name.toLowerCase().includes(state.search)
       ? run.tasks
       : run.tasks.filter((t, i) =>
-          `${keyOf(t, i)} ${t.model || ""} ${t.spec_short || ""}`
-            .toLowerCase()
-            .includes(state.search),
+          taskText(t, i).toLowerCase().includes(state.search),
         );
   const selectedTask = (run) =>
     run &&
@@ -194,7 +231,7 @@
       : run.state === "live"
         ? "working"
         : "pass";
-    return `<button class="${compact ? "compact-run" : "run-choice"}" data-run="${esc(run.run_id)}" data-focus="run:${esc(run.run_id)}" aria-pressed="${selectedRun()?.run_id === run.run_id}">${dot(cls)}${esc(run.run_name)}<span class="meta">${esc(runStats(run))}</span>${compact ? "" : progress(passed(run), run.tasks.length)}</button>`;
+    return `<button class="${compact ? "compact-run" : "run-choice"}" data-run="${esc(run.run_id)}" data-focus="run:${esc(run.run_id)}" aria-pressed="${selectedRun()?.run_id === run.run_id}">${dot(cls)}${esc(runLabel(run))}<span class="meta">${esc(runStats(run))}</span>${compact ? "" : progress(passed(run), run.tasks.length)}</button>`;
   }
   function renderConnection() {
     const connected = !state.runError && state.updated;
@@ -237,7 +274,7 @@
         runs
           .map(
             (r) =>
-              `<button data-run="${esc(r.run_id)}" data-focus="${id}:${esc(r.run_id)}" aria-pressed="${selectedRun()?.run_id === r.run_id}">${dot(attention(r) ? "retry" : r.state === "live" ? "working" : "pass")}${esc(r.run_name)}</button>`,
+              `<button data-run="${esc(r.run_id)}" data-focus="${id}:${esc(r.run_id)}" aria-pressed="${selectedRun()?.run_id === r.run_id}">${dot(attention(r) ? "retry" : r.state === "live" ? "working" : "pass")}${esc(runLabel(r))}</button>`,
           )
           .join("") || '<p class="meta empty-note">None yet</p>',
       );
@@ -250,7 +287,7 @@
         `<p class="empty">${state.search ? "No runs match your search." : "No runs yet. Start a Ringer run to see its progress here."}</p>`,
     );
     const run = selectedRun();
-    $("run-name").textContent = run?.run_name || "";
+    replace($("run-name"), run ? runHeading(run) : "");
     $("run-meta").textContent = run
       ? `${run.tasks.length} tasks · ${run.identity || "identity not reported"} · ${runStatus(run)} · started ${age(run.started_at)}`
       : "";
@@ -272,7 +309,7 @@
         )
           .map((t) => {
             const i = run.tasks.indexOf(t);
-            return `<tr class="${chosen === t ? "selected" : ""}"><td><button class="task-select" data-task="${esc(keyOf(t, i))}" data-focus="task:${esc(keyOf(t, i))}" aria-pressed="${chosen === t}">${esc(keyOf(t, i))}</button></td><td class="meta">${esc(t.model || "Model not reported")} · ${esc(t.engine || "Unknown harness")}</td><td>${badge(label(t, run), kind(t, run))}</td><td class="meta">${kind(t, run) === "waiting" ? "—" : esc(duration(t.elapsed_s))}</td></tr>`;
+            return `<tr class="${chosen === t ? "selected" : ""}"><td><button class="task-select" data-task="${esc(keyOf(t, i))}" data-focus="task:${esc(keyOf(t, i))}" aria-pressed="${chosen === t}">${esc(keyOf(t, i))}</button>${ticketLine(t, "div")}</td><td class="meta">${esc(t.model || "Model not reported")} · ${esc(t.engine || "Unknown harness")}</td><td>${badge(label(t, run), kind(t, run))}</td><td class="meta">${kind(t, run) === "waiting" ? "—" : esc(duration(t.elapsed_s))}</td></tr>`;
           })
           .join(
             "",
@@ -323,7 +360,7 @@
     );
     replace(
       $("task-inspector"),
-      `<p class="section-label">Selected task</p><h3>${esc(keyOf(task, run.tasks.indexOf(task)))}</h3>${badge(`${label(task, run)}${attempts ? ` · attempt ${attempts}${task.max_attempts ? ` of ${task.max_attempts}` : ""}` : ""}`, k)}${checkHTML(task)}${k === "retry" ? '<p class="retry">This task is retrying. Its failed check stays visible.</p>' : ""}<p class="meta">${esc(task.engine || "Unknown harness")} · ${esc(task.model || "Model not reported")} · ${esc(duration(task.elapsed_s))}</p>${task.activity && ["working", "retry"].includes(k) ? `<p class="meta">${esc(task.activity)}</p>` : ""}<div class="inspector-actions"><button data-action="logs" data-focus="logs">View logs</button><button data-action="result" data-focus="result" ${result ? "" : "disabled"}>Open result</button></div><details data-detail="${esc(run.run_id)}:${esc(keyOf(task))}"><summary>Task brief &amp; check</summary><p>${esc(task.spec || task.spec_short || "No brief reported.")}</p><pre class="check-output">${esc(task.check || "No check reported.")}</pre>${task.verified ? `<p class="meta">${esc(task.verified)}</p>` : ""}</details>`,
+      `<p class="section-label">Selected task</p><h3>${esc(keyOf(task, run.tasks.indexOf(task)))}</h3>${ticketLine(task, "p")}${badge(`${label(task, run)}${attempts ? ` · attempt ${attempts}${task.max_attempts ? ` of ${task.max_attempts}` : ""}` : ""}`, k)}${checkHTML(task)}${k === "retry" ? '<p class="retry">This task is retrying. Its failed check stays visible.</p>' : ""}<p class="meta">${esc(task.engine || "Unknown harness")} · ${esc(task.model || "Model not reported")} · ${esc(duration(task.elapsed_s))}</p>${task.activity && ["working", "retry"].includes(k) ? `<p class="meta">${esc(task.activity)}</p>` : ""}<div class="inspector-actions"><button data-action="logs" data-focus="logs">View logs</button><button data-action="result" data-focus="result" ${result ? "" : "disabled"}>Open result</button></div><details data-detail="${esc(run.run_id)}:${esc(keyOf(task))}"><summary>Task brief &amp; check</summary><p>${esc(task.spec || task.spec_short || "No brief reported.")}</p><pre class="check-output">${esc(task.check || "No check reported.")}</pre>${task.verified ? `<p class="meta">${esc(task.verified)}</p>` : ""}</details>`,
     );
   }
   function showView(view) {
@@ -1068,8 +1105,10 @@
       t = r?.tasks.find((t, i) => keyOf(t, i) === state.taskKey);
     if (!t) return;
     $("logs-heading").textContent = keyOf(t, r.tasks.indexOf(t));
-    $("log-meta").textContent =
-      `${r.run_name} / attempt ${num(t.attempts)} / ${label(t, r)}`;
+    replace(
+      $("log-meta"),
+      `${ticketLink(t) || esc(r.run_name)} / attempt ${num(t.attempts)} / ${esc(label(t, r))}`,
+    );
     replace(
       $("log-check"),
       checkHTML(t) +

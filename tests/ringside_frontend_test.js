@@ -364,8 +364,74 @@ const data = {
   await settle();
   assert.match(empty.el("run-picker").innerHTML, /No runs yet/);
   assert.equal(empty.el("open-folder").disabled, true);
+  // Open Engine runs share one name, so the ticket in the check tells them apart.
+  const check =
+    'python "C:\\x\\bin\\oe-check-result.py" --repo "dudarenok-maker/Castwright" --issue 6512 --engine "claude" --since 2026-12-27T20:44:12.770Z';
+  const heartbeat = (run_id, command, engine = "shell") => ({
+    run_id,
+    run_name: "open-engine-claude",
+    state: "live",
+    started_at: now,
+    tasks: [
+      {
+        key: "oe-heartbeat-claude",
+        status: "running",
+        engine,
+        check: command,
+      },
+    ],
+  });
+  const tickets = environment({
+    "/api/runs": {
+      runs: [
+        heartbeat("oe1", check),
+        heartbeat("oe2", check.replace(" --issue 6512", "")),
+        heartbeat(
+          "oe3",
+          'oe-check-result.py --repo "a/b<img>" --issue 7',
+          "<i>x</i>",
+        ),
+        // Another run whose task has a check of its own: nothing changes for it.
+        { ...run, tasks: [{ ...run.tasks[0], check: "npm test" }] },
+      ],
+    },
+    "/api/library": { artifacts: {} },
+  });
+  await settle();
+  for (const id of ["run-picker", "running-now", "compact-runs"]) {
+    assert.match(tickets.el(id).innerHTML, /#6512 - claude/);
+    assert.match(tickets.el(id).innerHTML, /no ticket - claude/);
+    assert.match(tickets.el(id).innerHTML, />Release</);
+    // Cards and sidebar entries are buttons, so they carry text only.
+    assert.doesNotMatch(tickets.el(id).innerHTML, /href=|<i>/);
+  }
+  const link =
+    /href="https:\/\/github\.com\/dudarenok-maker\/Castwright\/issues\/6512" target="_blank" rel="noopener"/;
+  const linked = ["run-name", "task-table", "task-inspector"];
+  tickets.click({ run: "oe1" });
+  for (const id of linked) assert.match(tickets.el(id).innerHTML, link);
+  tickets.click({ action: "logs" });
+  assert.match(tickets.el("log-meta").innerHTML, link);
+  // A repo that is not owner/name gets no link, and run text stays escaped.
+  tickets.click({ run: "oe3" });
+  tickets.click({ action: "logs" });
+  for (const id of [...linked, "log-meta"]) {
+    assert.match(tickets.el(id).innerHTML, /#7 - &lt;i&gt;x&lt;\/i&gt;/);
+    assert.doesNotMatch(tickets.el(id).innerHTML, /href=|<img>|<i>/);
+  }
+  tickets.click({ run: "release" });
+  assert.equal(tickets.el("run-name").innerHTML, "Release");
+  for (const id of ["task-table", "task-inspector"])
+    assert.doesNotMatch(
+      tickets.el(id).innerHTML,
+      /href=|no ticket|class="meta"><\/(div|p)>/,
+    );
+  tickets.input("search", "#6512");
+  assert.match(tickets.el("run-picker").innerHTML, /#6512/);
+  assert.doesNotMatch(tickets.el("run-picker").innerHTML, /Release|no ticket/);
+  assert.match(tickets.el("task-table").innerHTML, /data-task="oe-heartbeat/);
   console.log(
-    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
+    "PASS: ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
   );
 })().catch((error) => {
   console.error(error);
