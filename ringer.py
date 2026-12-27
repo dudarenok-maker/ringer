@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
-# ringer_pid.py is a sibling module; -I, -P, PYTHONSAFEPATH and by-path loaders
+# ringer_pid.py and ringer_activity.py are sibling modules; -I, -P, PYTHONSAFEPATH and by-path loaders
 # do not put this file's directory on sys.path, so do it explicitly.
 _RINGER_DIR = str(Path(__file__).resolve().parent)
 if _RINGER_DIR not in sys.path:
@@ -56,7 +56,18 @@ except ModuleNotFoundError as _exc:  # pragma: no cover - exercised via subproce
         raise
     raise SystemExit(
         f"ringer.py needs its sibling ringer_pid.py next to it (looked in {_RINGER_DIR}); "
-        "copy both files together, or reinstall from a full checkout."
+        "copy all of ringer.py, ringer_pid.py and ringer_activity.py together, "
+        "or reinstall from a full checkout."
+    ) from None
+try:
+    from ringer_activity import ActivityStore
+except ModuleNotFoundError as _exc:  # pragma: no cover - exercised via subprocess in tests.
+    if _exc.name != "ringer_activity":
+        raise
+    raise SystemExit(
+        f"ringer.py needs its sibling ringer_activity.py next to it (looked in {_RINGER_DIR}); "
+        "copy all of ringer.py, ringer_pid.py and ringer_activity.py together, "
+        "or reinstall from a full checkout."
     ) from None
 
 
@@ -140,7 +151,8 @@ function update(states) {
 # ---------------------------------------------------------------------------
 # One-request context packet selection
 # Inlined here (not a separate module) to keep Ringer standard-library-only;
-# the only sibling module is ringer_pid.py, the pid-liveness probe.
+# the only sibling modules are ringer_pid.py, the pid-liveness probe, and
+# ringer_activity.py, the Ringside transcript reader.
 # ---------------------------------------------------------------------------
 
 SUPPORTED_SUFFIXES = {
