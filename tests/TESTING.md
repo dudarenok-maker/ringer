@@ -98,8 +98,11 @@ without `allow-downloads` and worked with it (a zip and a blob, directly).
 `javascript:` and `data:` links and a `javascript:` form in the preview ran
 nothing.
 
-Not yet rechecked: the preview's `script-src 'none'` rule was added after that
-run, which matters most for the `javascript:` links in step 9.
+Rechecked the same day with `allow-downloads` and the preview's `script-src 'none'`
+rule in place: downloads worked in both places, and plain clicks on the
+`javascript:` links ran nothing. In the per-run dashboard's Artifact view a live
+page kept refreshing itself, isolated by the response header, and a saved version
+was shown sandboxed; switching between them kept the right mode.
 
 Safe actions: the disposable preview above, on a scratch port. Never use 8700.
 
