@@ -426,6 +426,24 @@ const data = {
       tickets.el(id).innerHTML,
       /href=|no ticket|class="meta"><\/(div|p)>/,
     );
+  // Only a real check run (the script followed by --repo) names the ticket.
+  const mentions = environment({
+    "/api/runs": {
+      runs: [
+        heartbeat("compile", "python -m py_compile bin/oe-check-result.py"),
+        heartbeat("quoted", "'bin/oe-check-result.py' --repo a/b --issue 9"),
+      ],
+    },
+    "/api/library": { artifacts: {} },
+  });
+  await settle();
+  assert.match(mentions.el("run-picker").innerHTML, />open-engine-claude</);
+  assert.match(mentions.el("run-picker").innerHTML, />#9 - shell</);
+  assert.doesNotMatch(mentions.el("run-picker").innerHTML, /no ticket/);
+  // A search finds what the card reads.
+  tickets.input("search", "no ticket");
+  assert.match(tickets.el("run-picker").innerHTML, /no ticket - claude/);
+  assert.doesNotMatch(tickets.el("run-picker").innerHTML, /Release|#6512/);
   tickets.input("search", "#6512");
   assert.match(tickets.el("run-picker").innerHTML, /#6512/);
   assert.doesNotMatch(tickets.el("run-picker").innerHTML, /Release|no ticket/);

@@ -85,7 +85,8 @@
   // task's check command says which ticket it is.
   function ticketOf(task) {
     const check = String(task?.check || "");
-    if (!check.includes("oe-check-result.py")) return null;
+    // Only a real check run: a task may just mention the script.
+    if (!/oe-check-result\.py["']?\s+--repo(?=[\s=]|$)/.test(check)) return null;
     const arg = (pattern) => check.match(pattern)?.[1] || null;
     return {
       repo: arg(/--repo\s+"?([\w.-]+\/[\w.-]+)"?(?=\s|$)/),
@@ -117,8 +118,8 @@
   };
   const runHeading = (run) => ticketLink(ticketTask(run)) || esc(run.run_name);
   const taskText = (task, i) => {
-    const issue = ticketOf(task)?.issue;
-    return `${keyOf(task, i)} ${task.model || ""} ${task.spec_short || ""} ${issue ? `#${issue}` : ""}`;
+    const ticket = ticketOf(task);
+    return `${keyOf(task, i)} ${task.model || ""} ${task.spec_short || ""} ${ticket ? ticketText(ticket) : ""}`;
   };
   function kind(task, run) {
     const s = String(task.status || task.state || "").toLowerCase();
