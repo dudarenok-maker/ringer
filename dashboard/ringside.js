@@ -1146,6 +1146,7 @@
       // Keep the steps shown; the next poll tries again.
       view.error = error.message;
       if (state.view === "logs") renderTrail();
+      else renderRuns();
       return;
     } finally {
       view.busy = false;
@@ -1309,7 +1310,8 @@
   // The side panel's line for a live run, plus any subagent still at work.
   function currentSteps(run, task) {
     const key = `runs|${run.run_id}/${keyOf(task, run.tasks.indexOf(task))}`;
-    if (state.activity.key !== key) return "";
+    if (state.activity.key !== key || state.activity.views.get("")?.error)
+      return "";
     const steps = stepsOf(state.activity, "");
     const newest = steps[steps.length - 1];
     return steps

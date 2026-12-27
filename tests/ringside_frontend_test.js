@@ -703,6 +703,44 @@ async function activityTrail() {
   await settle();
   assert.ok(!idle.calls.some((c) => String(c).includes("/api/activity")));
 
+  // A failed request on the runs page shows no old step as the current one.
+  const stale = served();
+  const side = environment(stale);
+  const sidePanel = () => side.el("task-inspector").innerHTML;
+  const sidePoll = async () => {
+    side.timers.find((t) => t.ms === 3000).fn();
+    await settle();
+  };
+  await settle();
+  assert.match(sidePanel(), /Ran Commit the change/);
+  stale[`${url}?since=c1`] = new Error("offline");
+  await sidePoll();
+  assert.match(sidePanel(), /brief excerpt/);
+  assert.doesNotMatch(sidePanel(), /Commit the change/);
+  stale[`${url}?since=c1`] = reply("c2", []);
+  await sidePoll();
+  assert.match(sidePanel(), /Ran Commit the change/);
+  assert.doesNotMatch(sidePanel(), /brief excerpt/);
+
+  // A failure that arrives after the operator left changes nothing.
+  const gone = served();
+  let refuse;
+  gone[url] = new Promise((_, reject) => (refuse = reject));
+  const left = environment(gone);
+  await settle();
+  left.click({ action: "logs" });
+  left.el("back-to-run").onclick();
+  gone[url] = reply("j1", [step(1, "t0", "ran", "Fresh view")], {
+    reset: true,
+  });
+  left.click({ action: "logs" });
+  await settle();
+  refuse(new Error("offline"));
+  await settle();
+  assert.match(left.el("activity").innerHTML, /Fresh view/);
+  assert.equal(left.el("raw-log").open, false);
+  assert.equal(left.el("activity-note").textContent, "");
+
   // An older server, or the native window: raw log only, no activity calls.
   for (const [payload, native] of [
     [served([]), false],
