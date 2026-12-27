@@ -1223,20 +1223,22 @@
         : "";
     return `<div class="step-detail">${box("in", "Input", detail.input) + box("out", "Output", detail.output) || '<p class="meta">Nothing recorded yet.</p>'}</div>`;
   }
-  function stepList(act, from, live, parents) {
+  // What the end of a step's row says; alive is whether the task still runs.
+  function stepOutcome(step, live, alive) {
+    if (step.status === "running") return live ? "running..." : "stopped";
+    if (step.status === "background")
+      return alive ? "in background" : "in background, result not seen";
+    const word = ["failed", "stopped"].includes(step.status) ? step.status : "";
+    return [word, stepDuration(step.duration_s)].filter(Boolean).join(" · ");
+  }
+  function stepList(act, from, live, parents, alive = live) {
     return stepsOf(act, from)
       .map((step) => {
         const key = `${from}/${step.id}`,
           open = act.open.has(key),
           running = step.status === "running",
           failed = step.status === "failed";
-        const outcome = running
-          ? live
-            ? "running..."
-            : "stopped"
-          : [failed ? "failed" : "", stepDuration(step.duration_s)]
-              .filter(Boolean)
-              .join(" · ");
+        const outcome = stepOutcome(step, live, alive);
         const latest =
           running && live && step.latest
             ? `<span class="step-latest">${esc(step.latest)}</span>`
@@ -1252,10 +1254,13 @@
             const empty =
               failure ||
               `<p class="meta">${view?.available === false ? "No steps from this subagent" : view?.available ? "No steps yet" : "Loading…"}</p>`;
-            const rows = stepList(act, step.agent, live, [
-              ...parents,
+            const rows = stepList(
+              act,
               step.agent,
-            ]);
+              live,
+              [...parents, step.agent],
+              alive,
+            );
             body += `<div class="step-group">${rows ? failure + rows : empty}</div>`;
           }
           body += detailHTML(act, key);

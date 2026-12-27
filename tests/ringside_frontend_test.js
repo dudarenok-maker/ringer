@@ -767,6 +767,96 @@ async function activityTrail() {
     assert.ok(!off.calls.some((c) => String(c).includes("/api/activity")));
   }
 }
+// One live task "k 1" with its log open, showing the given steps.
+async function openTrail(steps, { status = "running", extra = {} } = {}) {
+  const url = "/api/activity/r1/k%201";
+  const payload = {
+    "/api/runs": {
+      features: ["activity"],
+      runs: [
+        {
+          run_id: "r1",
+          run_name: "Trail",
+          state: "live",
+          started_at: now,
+          tasks: [{ key: "k 1", status, activity: "brief excerpt" }],
+        },
+      ],
+    },
+    "/api/library": { artifacts: {} },
+    "/logs/r1/k%201": "raw log",
+    [url]: {
+      available: true,
+      cursor: "c1",
+      reset: true,
+      steps: steps.map((s, i) => ({
+        seq: i + 1,
+        time: now,
+        kind: "ran",
+        status: "ok",
+        duration_s: null,
+        agent: null,
+        latest: null,
+        ...s,
+      })),
+    },
+    ...extra,
+  };
+  const env = environment(payload);
+  await settle();
+  env.click({ action: "logs" });
+  await settle();
+  const states = () =>
+    [...env.el("activity").innerHTML.matchAll(/step-state">([^<]*)</g)].map(
+      (m) => m[1],
+    );
+  const poll = async () => {
+    env.timers.find((t) => t.ms === 3000).fn();
+    await settle();
+  };
+  return { env, payload, url, states, poll };
+}
+// A command sent to the background is neither finished nor failed until told.
+async function backgroundSteps() {
+  const steps = [
+    { id: "a", summary: "Watch", status: "background" },
+    { id: "b", summary: "Server", status: "stopped", duration_s: 40 },
+    { id: "c", summary: "Gone", status: "stopped" },
+  ];
+  const live = await openTrail(steps);
+  assert.deepEqual(live.states(), [
+    "in background",
+    "stopped · 40s",
+    "stopped",
+  ]);
+  const over = await openTrail(steps, { status: "fail" });
+  assert.equal(over.states()[0], "in background, result not seen");
+  // A subagent that has ended may leave a command running behind it.
+  const nested = await openTrail(
+    [{ id: "ag", summary: "Review", agent: "aa" }],
+    {
+      extra: {
+        "/api/activity/r1/k%201?agent=aa": {
+          available: true,
+          cursor: "a1",
+          reset: true,
+          steps: [
+            {
+              id: "s1",
+              seq: 1,
+              kind: "ran",
+              summary: "Watch",
+              status: "background",
+            },
+          ],
+        },
+      },
+    },
+  );
+  nested.env.click({ step: "ag", in: "" });
+  await settle();
+  assert.ok(nested.states().includes("in background"), nested.states());
+}
 // The per-run dashboard's artifact frame: its own functions, a recording frame.
 function dashboardArtifactFrame() {
   const page = fs.readFileSync(
@@ -1067,6 +1157,7 @@ function dashboardArtifactFrame() {
   assert.doesNotMatch(tickets.el("run-picker").innerHTML, /Release|no ticket/);
   assert.match(tickets.el("task-table").innerHTML, /data-task="oe-heartbeat/);
   await activityTrail();
+  await backgroundSteps();
   console.log(
     "PASS: activity trail, ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
   );

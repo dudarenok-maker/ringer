@@ -7,6 +7,7 @@ file, a half line or an odd record is skipped, never raised.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import threading
@@ -21,7 +22,19 @@ SUMMARY_LIMIT = 200
 # Bytes of a transcript's start compared to notice that it was replaced.
 HEAD_BYTES = 4096
 AGENT_TOOLS = ("Agent", "Task")
+SHELL_TOOLS = ("Bash", "PowerShell")
 ASYNC_LAUNCH = "Async agent launched successfully"
+# The result of a command that is still running: started there, or moved there.
+BACKGROUND_LAUNCH = re.compile(
+    r"Command (?:running in background with ID:|did not complete within its [^\n]*moved to the background)"
+)
+NOTICE = "<task-notification>"
+# Completion notice status -> step status; an unknown status settles nothing.
+NOTICE_STATUS = {"completed": "ok", "failed": "failed", "killed": "stopped", "stopped": "stopped"}
+# Allowance for clock and file-time rounding at the ends of a run's window.
+WINDOW_SLACK_S = 2.0
+# How far into a transcript to look for the time it began.
+BEGAN_LINES = 50
 
 # tool name -> (kind, input keys tried in order for the summary)
 TOOL_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -77,6 +90,47 @@ def _result_text(content: object) -> str:
     )
 
 
+def _timestamp(value: object) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _first_timestamp(path: Path) -> float | None:
+    try:
+        with path.open("rb") as handle:
+            for _, line in zip(range(BEGAN_LINES), handle):
+                try:
+                    at = _timestamp(json.loads(line).get("timestamp"))
+                except Exception:  # an odd or half-written record
+                    continue
+                if at is not None:
+                    return at
+    except OSError:
+        pass
+    return None
+
+
+def _notice_text(record: dict[str, Any]) -> str:
+    """The task completion notice a record carries, in any of the three shapes."""
+    kind = record.get("type")
+    text = None
+    if kind == "queue-operation" and record.get("operation") == "enqueue":
+        text = record.get("content")
+    elif kind == "attachment":
+        attachment = record.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("commandMode") == "task-notification":
+            text = attachment.get("prompt")
+    elif kind == "user":
+        origin, message = record.get("origin"), record.get("message")
+        if isinstance(origin, dict) and origin.get("kind") == "task-notification" and isinstance(message, dict):
+            text = message.get("content")
+    return text if isinstance(text, str) and text.startswith(NOTICE) else ""
+
+
 def _read_meta(path: Path) -> dict[str, Any] | None:
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
@@ -99,7 +153,8 @@ class _Step:
     input: str = ""
     output: str = ""
     duration_s: float | None = None
-    background: bool = False
+    background: bool = False  # a subagent launched to run on its own
+    task_id: str = ""  # a shell command's background task
     # (status, duration_s, agent, latest) as shown, once a subagent is taken into account.
     shown: tuple[str, float | None, str | None, str | None] | None = None
 
@@ -135,6 +190,8 @@ class _Parser:
         self.base = self._tick()
         self.ended = False
         self.last_at: float | None = None
+        # Background task id -> (status, when) from its first completion notice.
+        self.notices: dict[str, tuple[str, float | None]] = {}
 
     def refresh(self) -> None:
         try:
@@ -163,17 +220,17 @@ class _Parser:
                 continue
 
     def _record(self, record: object) -> None:
-        if not isinstance(record, dict) or record.get("type") not in ("user", "assistant"):
+        if not isinstance(record, dict):
+            return
+        stamp = record.get("timestamp")
+        time = _clean(stamp) if isinstance(stamp, str) else ""
+        at = _timestamp(time)
+        self._notice(_notice_text(record), at)
+        if record.get("type") not in ("user", "assistant"):
             return
         message = record.get("message")
         if not isinstance(message, dict):
             return
-        stamp = record.get("timestamp")
-        time = _clean(stamp) if isinstance(stamp, str) else ""
-        try:
-            at = datetime.fromisoformat(time).timestamp()
-        except (ValueError, OverflowError, OSError):
-            at = None
         if at is not None:
             self.last_at = at
         assistant = record["type"] == "assistant"
@@ -192,7 +249,32 @@ class _Parser:
                 prefix = uuid if isinstance(uuid, str) and uuid else f"#{len(self.steps)}"
                 self._said(block.get("text"), f"{prefix}:{index}", time, at)
             elif not assistant and kind == "tool_result":
-                self._result(block, at)
+                self._result(block, at, record.get("toolUseResult"))
+
+    def _notice(self, text: str, at: float | None) -> None:
+        head = text.split("<summary>")[0]
+        found = re.search(r"<status>([^<]*)</status>", head)
+        status = NOTICE_STATUS.get(found[1]) if found else None
+        if status is None:
+            return
+        # "stopped" is reported when the session is next resumed, not when it stopped.
+        if found[1] == "stopped":
+            at = None
+        for task_id in re.findall(r"<task-id>([^<]*)</task-id>", head):
+            self.notices.setdefault(task_id, (status, at))
+            self._settle(task_id, *self.notices[task_id])
+
+    def _settle(self, task_id: str, status: str, at: float | None) -> None:
+        for step in self.steps.values():
+            if step.task_id == task_id and step.status == "background":
+                self._end(step, status, at)
+                step.rev = self._tick()
+                step.shown = None
+
+    def _end(self, step: _Step, status: str, at: float | None) -> None:
+        step.status = status
+        if at is not None and step.at is not None:
+            step.duration_s = round(max(0.0, at - step.at), 3)
 
     def _add(self, step_id: str, time: str, at: float | None, **fields: Any) -> None:
         old = self.steps.get(step_id)
@@ -223,7 +305,7 @@ class _Parser:
             input=_cut(json.dumps(tool_input, indent=2, ensure_ascii=False)),
         )
 
-    def _result(self, block: dict[str, Any], at: float | None) -> None:
+    def _result(self, block: dict[str, Any], at: float | None, extra: object) -> None:
         step_id = block.get("tool_use_id")
         step = self.steps.get(step_id) if isinstance(step_id, str) else None
         if step is None:
@@ -236,9 +318,21 @@ class _Parser:
         if not failed and step.tool in AGENT_TOOLS and output.startswith(ASYNC_LAUNCH):
             step.background = True  # only the subagent's own transcript says when it ends
             return
-        step.status = "failed" if failed else "ok"
-        if at is not None and step.at is not None:
-            step.duration_s = round(max(0.0, at - step.at), 3)
+        extra = extra if isinstance(extra, dict) else {}
+        task_id = extra.get("backgroundTaskId")
+        if not failed and (task_id or (step.tool in SHELL_TOOLS and BACKGROUND_LAUNCH.match(output))):
+            if not isinstance(task_id, str):
+                named = re.search(r"\bID: ([\w-]+)", output)
+                task_id = named[1] if named else ""
+            step.status, step.task_id = "background", task_id
+            if task_id in self.notices:
+                self._end(step, *self.notices[task_id])
+            return
+        self._end(step, "failed" if failed else "ok", at)
+        # A task stopped by hand leaves no notice.
+        stopped = extra.get("task_id")
+        if not failed and isinstance(stopped, str) and str(extra.get("message")).startswith("Successfully stopped task"):
+            self._settle(stopped, "stopped", at)
 
 
 @dataclass
@@ -256,11 +350,17 @@ class ActivityStore:
         self._id = secrets.token_hex(4)
         self._rev = 0
         self._sessions: OrderedDict[Path, _Session] = OrderedDict()  # by main path
+        # Main path -> (inode, size read, time it began), so it is read once.
+        self._began: dict[Path, tuple[int, int, float | None]] = {}
         self._lock = threading.Lock()
 
-    def steps(self, taskdir: str, *, since: str = "", agent: str = "") -> dict[str, Any]:
+    def steps(
+        self, taskdir: str, *, since: str = "", agent: str = "",
+        started: float | None = None, ended: float | None = None,
+    ) -> dict[str, Any]:
+        """started and ended bound the run (epoch seconds); other runs share taskdir."""
         with self._lock:
-            view = self._view(taskdir, agent)
+            view = self._view(taskdir, agent, started, ended)
             if view is None:
                 return {"available": False, "session": "", "other_sessions": 0,
                         "cursor": "", "reset": True, "steps": []}
@@ -278,9 +378,12 @@ class ActivityStore:
                     "cursor": f"{prefix}{self._rev}", "reset": reset,
                     "steps": sorted(steps, key=lambda step: step["seq"])}
 
-    def detail(self, taskdir: str, step_id: str, *, agent: str = "") -> dict[str, str] | None:
+    def detail(
+        self, taskdir: str, step_id: str, *, agent: str = "",
+        started: float | None = None, ended: float | None = None,
+    ) -> dict[str, str] | None:
         with self._lock:
-            view = self._view(taskdir, agent)
+            view = self._view(taskdir, agent, started, ended)
             step = view[0].steps.get(step_id) if view else None
             return {"input": step.input, "output": step.output} if step else None
 
@@ -288,8 +391,10 @@ class ActivityStore:
         self._rev += 1
         return self._rev
 
-    def _view(self, taskdir: str, agent: str) -> tuple[_Parser, str, int] | None:
-        """The up-to-date parser for the newest session, or one of its subagents."""
+    def _view(
+        self, taskdir: str, agent: str, started: float | None, ended: float | None
+    ) -> tuple[_Parser, str, int] | None:
+        """The up-to-date parser for the run's newest session, or one of its subagents."""
         if not taskdir:
             return None
         mains: list[tuple[int, str, Path]] = []
@@ -300,7 +405,9 @@ class ActivityStore:
         for path in paths:
             try:
                 if path.suffix == ".jsonl" and path.is_file():
-                    mains.append((path.stat().st_mtime_ns, path.name, path))
+                    stat = path.stat()
+                    if self._in_window(path, stat, started, ended):
+                        mains.append((stat.st_mtime_ns, path.name, path))
             except OSError:
                 continue
         if not mains:
@@ -317,6 +424,18 @@ class ActivityStore:
         while len(self._sessions) > 1 and sum(len(s.parsers) for s in self._sessions.values()) > self.max_parsers:
             self._sessions.popitem(last=False)
         return parser, main.stem, len(mains) - 1
+
+    def _in_window(self, path: Path, stat: os.stat_result, started: float | None, ended: float | None) -> bool:
+        if started is not None and stat.st_mtime < started - WINDOW_SLACK_S:
+            return False
+        if ended is None or stat.st_mtime <= ended + WINDOW_SLACK_S:
+            return True
+        # Written after the run ended: only one that began before then is its own.
+        inode, size, began = self._began.get(path, (None, 0, None))
+        if inode != stat.st_ino or (began is None and size != stat.st_size):
+            began = _first_timestamp(path)
+            self._began[path] = (stat.st_ino, stat.st_size, began)
+        return began is not None and began <= ended + WINDOW_SLACK_S
 
     def _subagents(self, main: Path) -> dict[str, Path]:
         try:

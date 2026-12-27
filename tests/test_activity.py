@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -24,6 +25,10 @@ SESSION = "11111111-aaaa"
 
 def at(time: str) -> str:
     return f"2026-12-28T{time}.000Z"
+
+
+def epoch(time: str) -> float:
+    return datetime.fromisoformat(f"2026-12-28T{time}+00:00").timestamp()
 
 
 def rec(kind: str, ts: str, *blocks: object, **extra: object) -> str:
@@ -47,6 +52,25 @@ def result_for(step_id: str, content: object = "done", *, ts: str = "21:20:11", 
 
 BASH = rec("assistant", "21:20:09", call("t1", "Bash", command="npm run typecheck", description="Typecheck"))
 ASYNC_LAUNCH = [{"type": "text", "text": "Async agent launched successfully.\nagentId: aa"}]
+MOVED = "Command did not complete within its 600s timeout and was moved to the background (ID: b1). Output: x"
+STARTED = "Command running in background with ID: b1. Output is being written to: x"
+
+
+def notice(status: str, task_id: str = "b1") -> str:
+    return (f"<task-notification>\n<task-id>{task_id}</task-id>\n<status>{status}</status>\n"
+            "<summary>Background command ended</summary>\n</task-notification>")
+
+
+def notice_records(status: str, ts: str) -> dict[str, str]:
+    """The three shapes a completion notice takes in a transcript."""
+    body = notice(status)
+    user = {"type": "user", "timestamp": at(ts), "origin": {"kind": "task-notification"},
+            "message": {"role": "user", "content": body}}
+    queued = {"type": "queue-operation", "operation": "enqueue", "timestamp": at(ts), "content": body}
+    attached = {"type": "attachment", "timestamp": at(ts), "attachment": {
+        "type": "queued_command", "commandMode": "task-notification", "prompt": body}}
+    return {name: json.dumps(record) + "\n"
+            for name, record in (("user", user), ("queue", queued), ("attachment", attached))}
 
 
 class ActivityTests(unittest.TestCase):
@@ -88,6 +112,128 @@ class ActivityTests(unittest.TestCase):
         self.append(rec("assistant", "21:20:00", call("t2", "Agent", description="Review", prompt="p")))
         self.append(result_for("t2", ASYNC_LAUNCH, ts="21:20:01"))
         return self.subagent("aa", "t2", rec("assistant", "21:21:00", call("s1", "Read", file_path="a.py")))
+
+    def backgrounded(self, content: str = STARTED, task_id: str | None = "b1") -> None:
+        extra = {"toolUseResult": {"backgroundTaskId": task_id}} if task_id else {}
+        block = {"type": "tool_result", "tool_use_id": "t1", "content": content, "is_error": False}
+        self.append(BASH + rec("user", "21:20:10", block, **extra))
+
+    def outcome(self) -> tuple[str, float | None]:
+        s = self.step("t1")
+        return s["status"], s["duration_s"]
+
+    def test_a_backgrounded_command_is_not_shown_as_finished(self) -> None:
+        for content, task_id in ((STARTED, "b1"), (MOVED, "b1"), (STARTED, None), (MOVED, None),
+                                 ("[hook] moved to the background by request", "b1")):
+            with self.subTest(content=content[:30], task_id=task_id):
+                self.main.unlink(missing_ok=True)
+                self.backgrounded(content, task_id)
+                self.assertEqual(("background", None), self.outcome())
+
+    def test_output_that_only_quotes_the_launch_message_is_not_background(self) -> None:
+        self.append(BASH + result_for("t1", "log:\n" + STARTED))
+        self.assertEqual("ok", self.step("t1")["status"])
+
+    def test_a_completion_notice_settles_a_background_command(self) -> None:
+        for status, expected in (("completed", ("ok", 61.0)), ("failed", ("failed", 61.0)),
+                                 ("killed", ("stopped", 61.0)), ("stopped", ("stopped", None)),
+                                 ("surprise", ("background", None))):
+            for shape, record in notice_records(status, "21:21:10").items():
+                with self.subTest(status=status, shape=shape):
+                    self.main.unlink(missing_ok=True)
+                    self.backgrounded()
+                    cursor = self.store.steps(TASKDIR)["cursor"]
+                    self.append(record)
+                    changed = self.steps(since=cursor)
+                    if status != "surprise":
+                        self.assertEqual(["t1"], [s["id"] for s in changed])
+                    self.assertEqual(expected, self.outcome())
+
+    def test_the_first_notice_wins_and_others_tasks_notices_are_ignored(self) -> None:
+        self.backgrounded()
+        self.append(rec("user", "21:20:30", text(notice("failed"))))  # typed text, not a notice
+        other = notice_records("failed", "21:20:40")["queue"].replace("<task-id>b1<", "<task-id>b2<")
+        self.append(other)
+        self.assertEqual(("background", None), self.outcome())
+        self.append(notice_records("completed", "21:21:10")["queue"])
+        self.append(notice_records("stopped", "21:25:10")["user"])
+        self.assertEqual(("ok", 61.0), self.outcome())
+
+    def test_a_notice_written_before_the_launch_result_still_settles_it(self) -> None:
+        self.append(BASH + notice_records("failed", "21:20:10")["queue"])
+        block = {"type": "tool_result", "tool_use_id": "t1", "content": STARTED, "is_error": False}
+        self.append(rec("user", "21:20:11", block, toolUseResult={"backgroundTaskId": "b1"}))
+        self.assertEqual(("failed", 1.0), self.outcome())
+
+    def test_stopping_a_task_settles_its_command(self) -> None:
+        self.backgrounded()
+        self.append(rec("assistant", "21:20:40", call("k1", "TaskStop", task_id="b1")))
+        block = {"type": "tool_result", "tool_use_id": "k1", "content": "stopped", "is_error": False}
+        stopped = {"message": "Successfully stopped task: b1", "task_id": "b1"}
+        self.append(rec("user", "21:20:49", block, toolUseResult=stopped))
+        self.assertEqual(("stopped", 40.0), self.outcome())
+
+    def test_a_notice_does_not_end_or_extend_a_subagent(self) -> None:
+        path = self.launch_background_agent()
+        self.append(result_for("s1", ts="21:21:30"), path)
+        self.append(rec("assistant", "21:23:00", text("Report"), stop_reason="end_turn"), path)
+        self.append(notice_records("completed", "21:29:00")["queue"], path)
+        self.append(notice_records("completed", "21:29:00")["attachment"], path)
+        s = self.step("t2")
+        self.assertEqual(("ok", 180.0), (s["status"], s["duration_s"]))
+
+    # The run's time window: one task folder is shared by every run of a manifest.
+    def transcript(self, name: str, began: str, written: str, step_id: str) -> Path:
+        path = self.folder / f"{name}.jsonl"
+        self.append(rec("assistant", began, call(step_id, "Read", file_path="f")), path)
+        os.utime(path, (epoch(written), epoch(written)))
+        return path
+
+    def window(self, started: str | None = None, ended: str | None = None) -> tuple:
+        bounds = {"started": started and epoch(started), "ended": ended and epoch(ended)}
+        data = self.store.steps(TASKDIR, **bounds)
+        return data["available"], [s["id"] for s in data["steps"]], data["other_sessions"]
+
+    def test_a_transcript_of_an_earlier_run_is_ignored(self) -> None:
+        self.transcript("run1", "09:00:00", "09:05:00", "a")
+        self.assertEqual((False, [], 0), self.window("18:00:00"))
+        self.assertIsNone(self.store.detail(TASKDIR, "a", started=epoch("18:00:00")))
+        self.assertEqual("", self.store.detail(TASKDIR, "a")["output"])
+
+    def test_a_transcript_of_a_later_run_is_ignored(self) -> None:
+        self.transcript("run1", "09:00:00", "09:05:00", "a")
+        self.transcript("run2", "18:00:00", "18:05:00", "b")
+        self.assertEqual((True, ["a"], 0), self.window("08:59:00", "09:06:00"))
+        self.assertIsNotNone(self.store.detail(TASKDIR, "a", ended=epoch("09:06:00")))
+        self.assertIsNone(self.store.detail(TASKDIR, "b", ended=epoch("09:06:00")))
+
+    def test_a_retry_inside_the_run_is_followed(self) -> None:
+        self.transcript("try1", "09:01:00", "09:02:00", "a")
+        self.transcript("try2", "09:03:00", "09:04:00", "b")
+        self.assertEqual((True, ["b"], 1), self.window("09:00:00", "09:05:00"))
+
+    def test_clock_rounding_does_not_hide_the_runs_own_transcript(self) -> None:
+        self.transcript("own", "09:00:00", "09:00:00", "a")
+        self.assertEqual((True, ["a"], 0), self.window("09:00:01", "08:59:59"))
+
+    def test_a_transcript_written_after_the_end_but_begun_before_it_stays(self) -> None:
+        self.transcript("own", "09:00:00", "09:30:00", "a")
+        self.assertEqual((True, ["a"], 0), self.window("08:59:00", "09:01:00"))
+
+    def test_a_transcript_with_no_time_yet_written_after_the_end_is_ignored(self) -> None:
+        self.transcript("own", "09:00:00", "09:05:00", "a")
+        half = self.folder / "next.jsonl"
+        self.append('{"type": "queue', half)
+        os.utime(half, (epoch("18:00:00"), epoch("18:00:00")))
+        self.assertEqual((True, ["a"], 0), self.window("08:59:00", "09:06:00"))
+
+    def test_an_idle_poll_of_an_ended_run_reads_no_transcript(self) -> None:
+        self.transcript("own", "09:00:00", "09:30:00", "a")
+        self.transcript("later", "18:00:00", "18:05:00", "b")
+        bounds = {"started": epoch("08:59:00"), "ended": epoch("09:06:00")}
+        cursor = self.store.steps(TASKDIR, **bounds)["cursor"]
+        with unittest.mock.patch.object(Path, "open", side_effect=AssertionError("opened")):
+            self.assertEqual([], self.store.steps(TASKDIR, since=cursor, **bounds)["steps"])
 
     def test_transcript_dir_replaces_every_non_alphanumeric(self) -> None:
         self.assertEqual(
@@ -462,7 +608,7 @@ class ActivityEndpointTests(unittest.TestCase):
         env = unittest.mock.patch.dict(os.environ, {"RINGER_HOME": str(root / "home")})
         env.start()
         self.addCleanup(env.stop)
-        state = root / "state"
+        state = self.state = root / "state"
         (state / "runs").mkdir(parents=True)
         taskdir = str(root / "work" / "task_1")
         run = {"run_id": "run 1", "tasks": [{"key": "a/b", "taskdir": taskdir}]}
@@ -470,13 +616,63 @@ class ActivityEndpointTests(unittest.TestCase):
         # A state file outside runs/, for the traversal request to aim at.
         outside = {"tasks": [{"key": "y", "taskdir": taskdir}]}
         (root / "x.json").write_text(json.dumps(outside), encoding="utf-8")
-        folder = ringer_activity.transcript_dir(taskdir, root / "projects")
+        self.taskdir = taskdir
+        folder = self.folder = ringer_activity.transcript_dir(taskdir, root / "projects")
         folder.mkdir(parents=True)
         (folder / f"{SESSION}.jsonl").write_text(BASH + result_for("t1", "clean"), encoding="utf-8")
         server = ringer.PersistentHudServer(state, preferred_port=0, open_viewer=False)
         server.activity_root = root / "projects"
         self.base = f"http://127.0.0.1:{server.start()}"
         self.addCleanup(server.stop)
+
+    def run_state(self, run_id: str, started: str, *, written: str | None = None, **extra: object) -> None:
+        run = {"run_id": run_id, "started_at": at(started), "tasks": [{"key": "a", "taskdir": self.taskdir}], **extra}
+        path = self.state / "runs" / f"{run_id}.json"
+        path.write_text(json.dumps(run), encoding="utf-8")
+        if written:
+            os.utime(path, (epoch(written), epoch(written)))
+
+    def transcript(self, name: str, began: str, written: str, step_id: str) -> None:
+        path = self.folder / f"{name}.jsonl"
+        path.write_text(rec("assistant", began, call(step_id, "Read", file_path="f")), encoding="utf-8")
+        os.utime(path, (epoch(written), epoch(written)))
+
+    def shown(self, run_id: str) -> tuple:
+        data = self.get(f"/api/activity/{run_id}/a")
+        return data["available"], [s["id"] for s in data["steps"]]
+
+    def two_runs(self) -> None:
+        (self.folder / f"{SESSION}.jsonl").unlink()
+        self.transcript("run1", "09:00:10", "09:05:00", "a")
+
+    def test_a_later_run_does_not_show_a_died_runs_steps(self) -> None:
+        self.two_runs()
+        self.run_state("one", "09:00:00", written="09:05:00")
+        self.run_state("two", "18:00:00", pid=os.getpid())  # no transcript: another engine
+        self.assertEqual((False, []), self.shown("two"))
+        self.assertEqual((True, ["a"]), self.shown("one"))
+
+    def test_an_earlier_run_does_not_show_a_later_runs_steps(self) -> None:
+        self.two_runs()
+        self.transcript("run2", "18:00:10", "18:05:00", "b")
+        # Finished, died with its pid gone, and died with its pid since reused.
+        for extra in ({"finished": True, "pid": os.getpid()}, {"pid": 2**31 - 7}, {"pid": os.getpid()}):
+            with self.subTest(extra=extra):
+                self.run_state("one", "09:00:00", written="09:05:00", **extra)
+                self.assertEqual((True, ["a"]), self.shown("one"))
+                self.assert_not_found("/api/activity/one/a?detail=b")
+
+    def test_a_rerun_whose_worker_never_started_shows_nothing(self) -> None:
+        self.two_runs()
+        self.run_state("two", "18:00:00", written="18:00:02", finished=True)
+        self.assertEqual((False, []), self.shown("two"))
+        self.assert_not_found("/api/activity/two/a?detail=a")
+
+    def test_a_live_run_has_no_end(self) -> None:
+        self.two_runs()
+        self.transcript("run2", "23:59:00", "23:59:30", "b")
+        self.run_state("one", "09:00:00", pid=os.getpid())
+        self.assertEqual((True, ["b"]), self.shown("one"))
 
     def get(self, path: str) -> dict:
         with urlopen(self.base + path, timeout=5) as response:

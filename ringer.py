@@ -5844,12 +5844,7 @@ def run_state_path_for_id(state_dir: Path, run_id: str) -> Path | None:
     return candidate
 
 
-def hud_task_record(state_dir: Path, run_id: str, task_key: str) -> dict[str, Any] | None:
-    """The recorded state of one task of one run."""
-    state_path = run_state_path_for_id(state_dir, run_id)
-    if state_path is None:
-        return None
-    state = read_json_object(state_path, {})
+def state_task(state: dict[str, Any], task_key: str) -> dict[str, Any] | None:
     tasks = state.get("tasks")
     if not isinstance(tasks, list):
         return None
@@ -5857,6 +5852,38 @@ def hud_task_record(state_dir: Path, run_id: str, task_key: str) -> dict[str, An
         if isinstance(task, dict) and task.get("key") == task_key:
             return task
     return None
+
+
+def hud_task_record(state_dir: Path, run_id: str, task_key: str) -> dict[str, Any] | None:
+    """The recorded state of one task of one run."""
+    state_path = run_state_path_for_id(state_dir, run_id)
+    if state_path is None:
+        return None
+    return state_task(read_json_object(state_path, {}), task_key)
+
+
+# A live run rewrites its state file every second; far longer means it stopped.
+RUN_STATE_STALE_S = 30.0
+
+
+def run_time_window(state_path: Path, state: dict[str, Any]) -> tuple[float | None, float | None]:
+    """When a run started and ended, in epoch seconds; no end while it is alive.
+
+    No end time is recorded, so it is the state file's last write: the final
+    one of a finished run, or the last sign of life of one that died."""
+    try:
+        started = datetime.fromisoformat(str(state.get("started_at"))).timestamp()
+        written = state_path.stat().st_mtime
+    except (ValueError, OverflowError, OSError):
+        return None, None
+    pid = state.get("pid")
+    alive = (
+        not state.get("finished")
+        and abs(time.time() - written) < RUN_STATE_STALE_S
+        and isinstance(pid, int)
+        and pid_is_alive(pid)
+    )
+    return started, None if alive else written
 
 
 def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | None:
@@ -6105,23 +6132,26 @@ class PersistentHudServer:
                     return
                 if path.startswith("/api/activity/"):
                     run_id_raw, _, task_key_raw = path[len("/api/activity/") :].partition("/")
-                    task = hud_task_record(
-                        state_dir, urllib.parse.unquote(run_id_raw), urllib.parse.unquote(task_key_raw)
-                    )
+                    state_path = run_state_path_for_id(state_dir, urllib.parse.unquote(run_id_raw))
+                    state = read_json_object(state_path, {}) if state_path else {}
+                    task = state_task(state, urllib.parse.unquote(task_key_raw))
                     if task is None:
                         send_error_safe(self, HTTPStatus.NOT_FOUND)
                         return
-                    # The folder comes from the run's recorded state, never from the request.
+                    # The folder and time window come from the run's recorded state, never from the request.
                     taskdir = task.get("taskdir")
                     taskdir = str(Path(taskdir).expanduser()) if isinstance(taskdir, str) and taskdir else ""
                     params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     agent = (params.get("agent") or [""])[0]
                     step_id = (params.get("detail") or [""])[0]
+                    started, ended = run_time_window(state_path, state)
                     if not step_id:
                         since = (params.get("since") or [""])[0]
-                        send_json_response(self, activity.steps(taskdir, since=since, agent=agent))
+                        send_json_response(
+                            self, activity.steps(taskdir, since=since, agent=agent, started=started, ended=ended)
+                        )
                         return
-                    detail = activity.detail(taskdir, step_id, agent=agent)
+                    detail = activity.detail(taskdir, step_id, agent=agent, started=started, ended=ended)
                     if detail is None:
                         send_error_safe(self, HTTPStatus.NOT_FOUND)
                     else:
