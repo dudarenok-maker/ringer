@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 from datetime import datetime
@@ -659,6 +661,91 @@ class ActivityEndpointTests(unittest.TestCase):
         data = self.get(f"/api/activity/{run_id}/a")
         return data["available"], [s["id"] for s in data["steps"]]
 
+    # Whether an unfinished run's Ringer is still there. /api/runs and the trail's
+    # time window share one decision.
+    def recorded(self, run_id: str = "r", *, age_s: float = 0.0, **extra: object) -> Path:
+        run = {"run_id": run_id, "state": "live", "finished": False, "pid": os.getpid(),
+               "started_at": at("09:00:00"), "tasks": [{"key": "a", "taskdir": self.taskdir}], **extra}
+        path = self.state / "runs" / f"{run_id}.json"
+        path.write_text(json.dumps(run), encoding="utf-8")
+        os.utime(path, (time.time() - age_s,) * 2)
+        return path
+
+    def listed(self, run_id: str = "r") -> str:
+        return {r["run_id"]: r for r in self.get("/api/runs")["runs"] if "run_id" in r}[run_id]["state"]
+
+    def dead_pid(self) -> int:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=60)
+        pid = proc.pid
+        del proc  # Windows keeps the pid while a handle on the process is open
+        return pid
+
+    def test_a_run_whose_ringer_was_killed_is_listed_as_died(self) -> None:
+        for age_s in (0.0, 7200.0):
+            with self.subTest(age_s=age_s):
+                path = self.recorded(pid=self.dead_pid(), age_s=age_s)
+                before = path.read_bytes(), path.stat().st_mtime_ns
+                self.assertEqual("died", self.listed())
+                self.assertEqual(before, (path.read_bytes(), path.stat().st_mtime_ns))
+
+    def test_a_finished_run_is_not_died(self) -> None:
+        self.recorded(pid=self.dead_pid(), state="finished", finished=True, age_s=7200)
+        self.assertEqual("finished", self.listed())
+
+    def test_a_stale_state_file_alone_does_not_make_a_run_died(self) -> None:
+        start = ringer.process_start_time(os.getpid())
+        identity = {} if start is None else {"pid_start": start, "pid_boot": ringer.process_boot_id()}
+        cases = [("unidentified, briefly stale", {"age_s": 600})]
+        if start is not None:
+            cases.append(("same process, long stale", {"age_s": 7 * 86400, **identity}))
+        for name, extra in cases:
+            with self.subTest(name):
+                self.recorded(**extra)
+                self.assertEqual("live", self.listed())
+
+    def test_an_unidentified_pid_on_a_long_dead_file_was_reused(self) -> None:
+        self.recorded(age_s=7200)
+        self.assertEqual("died", self.listed())
+
+    @unittest.skipIf(ringer.process_start_time(os.getpid()) is None, "no process start times here")
+    def test_a_reused_pid_is_recognised_by_its_start_time(self) -> None:
+        other = {"pid_start": 1.0, "pid_boot": ringer.process_boot_id()}
+        self.recorded(**other)
+        self.assertEqual("died", self.listed())
+        # A state written before runs recorded it: the active-run entry has it.
+        self.recorded()
+        entry = {"r": {"pid": os.getpid(), **other}}
+        ringer.active_runs_path().parent.mkdir(parents=True, exist_ok=True)
+        ringer.active_runs_path().write_text(json.dumps(entry), encoding="utf-8")
+        self.assertEqual("died", self.listed())
+
+    def test_a_run_that_finishes_while_being_checked_is_not_died(self) -> None:
+        self.recorded()
+
+        def exits(*_args: object) -> bool:
+            self.recorded(state="finished", finished=True)
+            return False
+
+        with unittest.mock.patch.object(ringer, "pid_is_alive", exits):
+            self.assertEqual("finished", self.listed())
+
+    def test_the_window_of_a_stale_but_alive_run_stays_open(self) -> None:
+        self.two_runs()
+        self.transcript("run2", "23:59:00", "23:59:30", "b")
+        start = ringer.process_start_time(os.getpid())
+        identity = {} if start is None else {"pid_start": start, "pid_boot": ringer.process_boot_id()}
+        self.recorded(age_s=600, **identity)
+        self.assertEqual((True, ["b"]), self.shown("r"))
+
+    def test_the_run_records_which_process_it_is(self) -> None:
+        writer = ringer.StateWriter(
+            "r", "n", "i", self.state, {}, datetime.now(), [], threading.RLock()
+        )
+        state = writer.snapshot()
+        self.assertEqual(ringer.process_start_time(os.getpid()), state["pid_start"])
+        self.assertEqual(ringer.process_boot_id(), state["pid_boot"])
+
     def two_runs(self) -> None:
         (self.folder / f"{SESSION}.jsonl").unlink()
         self.transcript("run1", "09:00:10", "09:05:00", "a")
@@ -673,8 +760,8 @@ class ActivityEndpointTests(unittest.TestCase):
     def test_an_earlier_run_does_not_show_a_later_runs_steps(self) -> None:
         self.two_runs()
         self.transcript("run2", "18:00:10", "18:05:00", "b")
-        # Finished, died with its pid gone, and died with its pid since reused.
-        for extra in ({"finished": True, "pid": os.getpid()}, {"pid": 2**31 - 7}, {"pid": os.getpid()}):
+        # Finished, and died with its pid gone.
+        for extra in ({"finished": True, "pid": os.getpid()}, {"pid": 2**31 - 7}):
             with self.subTest(extra=extra):
                 self.run_state("one", "09:00:00", written="09:05:00", **extra)
                 self.assertEqual((True, ["a"]), self.shown("one"))

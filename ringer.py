@@ -2376,6 +2376,9 @@ class StateWriter:
         self.state_dir = state_dir
         self.path = path or (state_dir / "runs" / f"{run_id}.json")
         self.pid = os.getpid()
+        # With the pid, tells this process from a later one that reuses it.
+        self.pid_start = process_start_time(self.pid)
+        self.pid_boot = process_boot_id()
         self.port: int | None = None
         self.finished = False
         self.summary: dict[str, int] | None = None
@@ -2514,6 +2517,8 @@ class StateWriter:
                 "identity": self.identity,
                 "state": "finished" if self.finished else "live",
                 "pid": self.pid,
+                "pid_start": self.pid_start,
+                "pid_boot": self.pid_boot,
                 "port": self.port,
                 "dashboard_port": self.port,
                 "max_parallel": self.max_parallel,
@@ -5791,9 +5796,43 @@ def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, A
     runs: list[dict[str, Any]] = []
     for path in paths[:limit]:
         data = read_json_object(path, {})
-        if data:
-            runs.append(data)
+        if not data:
+            continue
+        if run_is_dead(data, path_mtime(path)):
+            # It may have finished between the read and the check.
+            data = read_json_object(path, data)
+            if not data.get("finished"):
+                # Said in this answer only; the file stays as the run left it.
+                data["state"] = "died"
+        runs.append(data)
     return runs
+
+
+# An unfinished run whose process cannot be identified, and whose pid exists, is
+# taken for dead only once its state file is this old: a live run rewrites it
+# every second, but a slow disk, a sleeping machine or a blocked writer can
+# leave it stale for a while.
+RUN_STATE_ABANDONED_S = 3600.0
+
+
+def run_is_dead(state: dict[str, Any], written: float) -> bool:
+    """True on evidence that the Ringer process of an unfinished run is gone.
+
+    written is the state file's modification time. A false "died" on a working
+    run is worse than a late one, so every doubt counts as alive."""
+    pid = state.get("pid")
+    if state.get("finished") or not isinstance(pid, int) or not 0 < pid < 2**32:
+        return False
+    if not pid_is_alive(pid):
+        return True
+    start, boot = coerce_start_time(state.get("pid_start")), state.get("pid_boot")
+    if start is None:  # written by an older Ringer: ask the active-run entry
+        entry = read_active_runs_file().get(str(state.get("run_id")))
+        if isinstance(entry, dict) and entry.get("pid") == pid:
+            start, boot = coerce_start_time(entry.get("pid_start")), entry.get("pid_boot")
+    if start is not None:
+        return not pid_is_alive(pid, start, boot)
+    return written > 0 and time.time() - written > RUN_STATE_ABANDONED_S
 
 
 def read_active_runs_file() -> dict[str, Any]:
@@ -5862,10 +5901,6 @@ def hud_task_record(state_dir: Path, run_id: str, task_key: str) -> dict[str, An
     return state_task(read_json_object(state_path, {}), task_key)
 
 
-# A live run rewrites its state file every second; far longer means it stopped.
-RUN_STATE_STALE_S = 30.0
-
-
 def run_time_window(state_path: Path, state: dict[str, Any]) -> tuple[float | None, float | None]:
     """When a run started and ended, in epoch seconds; no end while it is alive.
 
@@ -5876,14 +5911,8 @@ def run_time_window(state_path: Path, state: dict[str, Any]) -> tuple[float | No
         written = state_path.stat().st_mtime
     except (ValueError, OverflowError, OSError):
         return None, None
-    pid = state.get("pid")
-    alive = (
-        not state.get("finished")
-        and abs(time.time() - written) < RUN_STATE_STALE_S
-        and isinstance(pid, int)
-        and pid_is_alive(pid)
-    )
-    return started, None if alive else written
+    ended = state.get("finished") or run_is_dead(state, written)
+    return started, written if ended else None
 
 
 def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | None:
