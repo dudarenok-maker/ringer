@@ -297,7 +297,7 @@ class WindowsJobProcessTests(unittest.IsolatedAsyncioTestCase):
     async def test_hud_starts_inside_a_job_that_forbids_breakaway(self) -> None:
         import socket
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmpdir = Path(tmp)
             go, pidfile = tmpdir / "go", tmpdir / "hud.pid"
             fake_hud = tmpdir / "fake_hud.py"
