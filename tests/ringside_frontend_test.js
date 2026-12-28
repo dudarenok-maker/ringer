@@ -768,7 +768,10 @@ async function activityTrail() {
   }
 }
 // One live task "k 1" with its log open, showing the given steps.
-async function openTrail(steps, { status = "running", extra = {} } = {}) {
+async function openTrail(
+  steps,
+  { status = "running", task = {}, extra = {} } = {},
+) {
   const url = "/api/activity/r1/k%201";
   const payload = {
     "/api/runs": {
@@ -779,7 +782,7 @@ async function openTrail(steps, { status = "running", extra = {} } = {}) {
           run_name: "Trail",
           state: "live",
           started_at: now,
-          tasks: [{ key: "k 1", status, activity: "brief excerpt" }],
+          tasks: [{ key: "k 1", status, activity: "brief excerpt", ...task }],
         },
       ],
     },
@@ -888,6 +891,41 @@ async function stoppedSteps() {
     await settle();
     assert.equal(nested.states()[1], expected, status);
   }
+}
+// During a retry the last attempt's steps are still the only ones there are.
+async function retriedSteps() {
+  const began = Date.parse(now);
+  const at = (seconds) => new Date(began + seconds * 1000).toISOString();
+  const old = { status: "running", time: at(-60) };
+  const retrying = {
+    status: "retrying",
+    task: { attempt_started_at: now },
+  };
+  const trail = await openTrail(
+    [
+      { id: "a", summary: "Old test", ...old },
+      { id: "ag", summary: "Old review", agent: "aa", latest: "x", ...old },
+      { id: "b", summary: "Old watch", ...old, status: "background" },
+      // Clock rounding does not stop the new attempt's first step.
+      { id: "c", summary: "New test", status: "running", time: at(-1) },
+      { id: "d", summary: "New build", status: "running", time: at(5) },
+    ],
+    retrying,
+  );
+  assert.deepEqual(trail.states(), [
+    "stopped",
+    "stopped",
+    "in background, result not seen",
+    "running...",
+    "running...",
+  ]);
+  assert.doesNotMatch(trail.env.el("activity").innerHTML, /step-latest/);
+  trail.env.el("back-to-run").onclick();
+  await settle();
+  assert.doesNotMatch(
+    trail.env.el("task-inspector").innerHTML,
+    /Old review: x/,
+  );
 }
 // A step's detail shows the newest answer, and a failed refresh is retried.
 async function detailRequests() {
@@ -1344,6 +1382,7 @@ function dashboardArtifactFrame() {
   await activityTrail();
   await backgroundSteps();
   await stoppedSteps();
+  await retriedSteps();
   await detailRequests();
   await searchesAndChecks();
   console.log(

@@ -26,12 +26,14 @@ SHELL_TOOLS = ("Bash", "PowerShell")
 ASYNC_LAUNCH = "Async agent launched successfully"
 # The result of a command that is still running: started there, or moved there.
 BACKGROUND_LAUNCH = re.compile(
-    r"Command (?:running in background with ID:|did not complete within its [^\n]*moved to the background)"
+    r"Command (?:running in background with ID:|was moved to the background \(ID:"
+    r"|did not complete within its [^\n]*moved to the background)"
 )
 NOTICE = "<task-notification>"
 # Completion notice status -> step status; an unknown status settles nothing.
 NOTICE_STATUS = {"completed": "ok", "failed": "failed", "killed": "stopped", "stopped": "stopped"}
-# Allowance for clock and file-time rounding at the ends of a run's window.
+# Allowance for clock and file-time rounding, at the ends of a run's window and
+# between a subagent's last record and the notice that it ended.
 WINDOW_SLACK_S = 2.0
 # How far into a transcript to look for the time it began.
 BEGAN_LINES = 50
@@ -192,8 +194,11 @@ class _Parser:
         self.base = self._tick()
         self.ended = False
         self.last_at: float | None = None
-        # Background task id -> (status, when) from its first completion notice.
+        # Background task id (a subagent's is its agent id) -> (status, when),
+        # from its latest completion notice or TaskStop. A resumed subagent ends
+        # more than once; one notice is also delivered more than once.
         self.notices: dict[str, tuple[str, float | None]] = {}
+        self.noticed: set[int] = set()  # hashes of the notice texts read
 
     def refresh(self) -> None:
         try:
@@ -257,14 +262,15 @@ class _Parser:
         head = text.split("<summary>")[0]
         found = re.search(r"<status>([^<]*)</status>", head)
         status = NOTICE_STATUS.get(found[1]) if found else None
-        if status is None:
+        if status is None or hash(text) in self.noticed:
             return
+        self.noticed.add(hash(text))
         # "stopped" is reported when the session is next resumed, not when it stopped.
         if found[1] == "stopped":
             at = None
         for task_id in re.findall(r"<task-id>([^<]+)</task-id>", head):
-            self.notices.setdefault(task_id, (status, at))
-            self._settle(task_id, *self.notices[task_id])
+            self.notices[task_id] = (status, at)
+            self._settle(task_id, status, at)
 
     def _settle(self, task_id: str, status: str, at: float | None) -> None:
         for step in self.steps.values():
@@ -318,7 +324,7 @@ class _Parser:
         step.shown = None
         failed = block.get("is_error") is True
         if not failed and step.tool in AGENT_TOOLS and output.startswith(ASYNC_LAUNCH):
-            step.background = True  # only the subagent's own transcript says when it ends
+            step.background = True  # this is the launch, not the end: see _link
             return
         extra = extra if isinstance(extra, dict) else {}
         task_id = extra.get("backgroundTaskId")
@@ -331,9 +337,10 @@ class _Parser:
                 self._end(step, *self.notices[task_id])
             return
         self._end(step, "failed" if failed else "ok", at)
-        # A task stopped by hand leaves no notice.
+        # A task stopped by hand may leave no notice.
         stopped = extra.get("task_id")
         if not failed and isinstance(stopped, str) and str(extra.get("message")).startswith("Successfully stopped task"):
+            self.notices[stopped] = ("stopped", at)
             self._settle(stopped, "stopped", at)
 
 
@@ -421,11 +428,12 @@ class ActivityStore:
         session = self._sessions.setdefault(main, _Session())
         self._sessions.move_to_end(main)
         parser = self._parser(session, subagents[agent] if agent else main)
-        self._link(session, parser, subagents)
         if agent:
-            # A subagent's command is often reported only in the main transcript.
+            # What a subagent started is often reported only in the main transcript.
             for task_id, notice in self._parser(session, main).notices.items():
+                parser.notices[task_id] = notice
                 parser._settle(task_id, *notice)
+        self._link(session, parser, subagents)
         # The session just viewed stays whole, even if it alone is over the budget.
         while len(self._sessions) > 1 and sum(len(s.parsers) for s in self._sessions.values()) > self.max_parsers:
             self._sessions.popitem(last=False)
@@ -434,14 +442,20 @@ class ActivityStore:
     def _in_window(self, path: Path, stat: os.stat_result, started: float | None, ended: float | None) -> bool:
         if started is not None and stat.st_mtime < started - WINDOW_SLACK_S:
             return False
-        if ended is None or stat.st_mtime <= ended + WINDOW_SLACK_S:
+        late = ended is not None and stat.st_mtime > ended + WINDOW_SLACK_S
+        if started is None and not late:
             return True
-        # Written after the run ended: only one that began before then is its own.
+        # An earlier run's worker may still be writing, and a later run's writes
+        # after this one ended: when the transcript began tells them apart.
         inode, size, began = self._began.get(path, (None, 0, None))
         if inode != stat.st_ino or (began is None and size != stat.st_size):
             began = _first_timestamp(path)
             self._began[path] = (stat.st_ino, stat.st_size, began)
-        return began is not None and began <= ended + WINDOW_SLACK_S
+        if began is None:  # no record yet says
+            return not late
+        if started is not None and began < started - WINDOW_SLACK_S:
+            return False
+        return not late or began <= ended + WINDOW_SLACK_S
 
     def _subagents(self, main: Path) -> dict[str, Path]:
         try:
@@ -482,6 +496,13 @@ class ActivityStore:
                 finished = finished or sub.ended
                 if step.background and finished:
                     status = "ok"
+                # A subagent stopped from outside writes no end of its own. One
+                # that has written since its notice was resumed and runs again.
+                notice = parser.notices.get(agent_id) if step.background and not sub.ended else None
+                if notice and (notice[1] is None or (sub.last_at or 0) <= notice[1] + WINDOW_SLACK_S):
+                    status, finished = notice[0], False
+                    if notice[1] is not None and step.at is not None:
+                        duration_s = round(max(0.0, notice[1] - step.at), 3)
                 if status == "running":
                     newest = next(reversed(sub.steps.values()), None)
                     if newest:

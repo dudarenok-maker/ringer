@@ -1248,6 +1248,11 @@
         : "";
     return `<div class="step-detail">${box("in", "Input", detail.input) + box("out", "Output", detail.output) || '<p class="meta">Nothing recorded yet.</p>'}</div>`;
   }
+  // A retrying task's trail can still be the last attempt's: nothing in that runs.
+  // Two seconds allow for clock rounding.
+  const fromEarlierAttempt = (step, task) =>
+    task?.status === "retrying" &&
+    Date.parse(step.time) < Date.parse(task.attempt_started_at) - 2000;
   // What the end of a step's row says; alive is whether the task still runs.
   function stepOutcome(step, live, alive) {
     if (step.status === "running") return live ? "running..." : "stopped";
@@ -1256,16 +1261,18 @@
     const word = ["failed", "stopped"].includes(step.status) ? step.status : "";
     return [word, stepDuration(step.duration_s)].filter(Boolean).join(" · ");
   }
-  function stepList(act, from, live, parents, alive = live) {
+  function stepList(act, from, task, live, parents, alive = live) {
     return stepsOf(act, from)
       .map((step) => {
         const key = `${from}/${step.id}`,
           open = act.open.has(key),
           running = step.status === "running",
-          failed = step.status === "failed";
-        const outcome = stepOutcome(step, live, alive);
+          failed = step.status === "failed",
+          earlier = fromEarlierAttempt(step, task),
+          going = running && live && !earlier;
+        const outcome = stepOutcome(step, live && !earlier, alive && !earlier);
         const latest =
-          running && live && step.latest
+          going && step.latest
             ? `<span class="step-latest">${esc(step.latest)}</span>`
             : "";
         let body = "";
@@ -1282,8 +1289,9 @@
             const rows = stepList(
               act,
               step.agent,
+              task,
               // An ended subagent's unfinished step has stopped with it.
-              live && running,
+              going,
               [...parents, step.agent],
               alive,
             );
@@ -1317,12 +1325,9 @@
     note.textContent = text;
     if (el.hidden) return;
     const run = state.runs.find((r) => r.run_id === state.runId);
-    const live = taskLive(
-      run,
-      run?.tasks.find((t, i) => keyOf(t, i) === state.taskKey),
-    );
+    const task = run?.tasks.find((t, i) => keyOf(t, i) === state.taskKey);
     const html =
-      stepList(act, "", live, []) ||
+      stepList(act, "", task, taskLive(run, task), []) ||
       `<p class="empty">${main?.available ? "No steps yet." : "Loading activity…"}</p>`;
     if (html === act.html) return;
     // Re-rendering would lose selected text; a later render catches up.
@@ -1355,11 +1360,13 @@
       return "";
     const steps = stepsOf(state.activity, "");
     const newest = steps[steps.length - 1];
+    const atWork = (s) =>
+      s.status === "running" && s.latest && !fromEarlierAttempt(s, task);
     return steps
-      .filter((s) => s === newest || (s.status === "running" && s.latest))
+      .filter((s) => s === newest || atWork(s))
       .map(
         (s) =>
-          `<p class="meta current-step">${esc(s.status === "running" && s.latest ? `${s.agent ? "Agent " : ""}${s.summary}: ${s.latest}` : `${s.agent ? "Agent" : VERBS[s.kind] || ""} ${s.summary}`)}</p>`,
+          `<p class="meta current-step">${esc(atWork(s) ? `${s.agent ? "Agent " : ""}${s.summary}: ${s.latest}` : `${s.agent ? "Agent" : VERBS[s.kind] || ""} ${s.summary}`)}</p>`,
       )
       .join("");
   }

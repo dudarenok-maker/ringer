@@ -2257,6 +2257,7 @@ class TaskRuntime:
     status: str = "queued"
     spec_short: str = ""
     attempts: int = 0
+    attempt_started_at: datetime | None = None
     started_at_monotonic: float | None = None
     ended_at_monotonic: float | None = None
     worker_pid: int | None = None
@@ -2490,6 +2491,9 @@ class StateWriter:
                     "elapsed_s": round(runtime.elapsed_s(now), 1),
                     "tokens": runtime.tokens,
                     "attempts": runtime.attempts,
+                    "attempt_started_at": (
+                        runtime.attempt_started_at.isoformat() if runtime.attempt_started_at else None
+                    ),
                     "children": ProcessTree.count_named_descendants(
                         runtime.worker_pid, children, commands, process_name
                     ),
@@ -9803,6 +9807,7 @@ class RingerRunner:
                 retrying = attempt > 1
                 with self.lock:
                     runtime.attempts = attempt
+                    runtime.attempt_started_at = datetime.now(timezone.utc)
                     runtime.status = "retrying" if retrying else "running"
                 attempt_started = time.monotonic()
                 worker = await self._run_worker(runtime, current_spec, attempt)

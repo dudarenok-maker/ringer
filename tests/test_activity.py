@@ -126,7 +126,9 @@ class ActivityTests(unittest.TestCase):
 
     def test_a_backgrounded_command_is_not_shown_as_finished(self) -> None:
         for content, task_id in ((STARTED, "b1"), (MOVED, "b1"), (STARTED, None), (MOVED, None),
-                                 ("[hook] moved to the background by request", "b1")):
+                                 ("[hook] moved to the background by request", "b1"),
+                                 ("Command was moved to the background (ID: b1) after running for 180s. x", None),
+                                 ("Command was moved to the background (ID: b1) so that a message x", None)):
             with self.subTest(content=content[:30], task_id=task_id):
                 self.main.unlink(missing_ok=True)
                 self.backgrounded(content, task_id)
@@ -166,6 +168,57 @@ class ActivityTests(unittest.TestCase):
         block = {"type": "tool_result", "tool_use_id": "t1", "content": STARTED, "is_error": False}
         self.append(rec("user", "21:20:11", block, toolUseResult={"backgroundTaskId": "b1"}))
         self.assertEqual(("failed", 1.0), self.outcome())
+
+    def test_a_moved_command_without_the_field_is_settled_by_its_notice(self) -> None:
+        self.backgrounded("Command was moved to the background (ID: b1) after running for 180s.", None)
+        self.append(notice_records("failed", "21:29:09")["queue"])
+        self.assertEqual(("failed", 540.0), self.outcome())
+
+    # 5: a background subagent that was stopped writes no end of its own.
+    def agent_state(self) -> tuple:
+        s = self.step("t2")
+        return s["status"], s["duration_s"], s["latest"]
+
+    def test_stopping_a_background_subagent_settles_its_step(self) -> None:
+        self.launch_background_agent()
+        cursor = self.store.steps(TASKDIR)["cursor"]
+        block = {"type": "tool_result", "tool_use_id": "k1", "content": "stopped", "is_error": False}
+        stopped = {"message": "Successfully stopped task: aa", "task_id": "aa"}
+        self.append(rec("assistant", "21:21:30", call("k1", "TaskStop", task_id="aa")))
+        self.append(rec("user", "21:22:00", block, toolUseResult=stopped))
+        self.assertIn("t2", [s["id"] for s in self.steps(since=cursor)])
+        self.assertEqual(("stopped", 120.0, None), self.agent_state())
+
+    def test_a_background_subagents_notice_settles_its_step(self) -> None:
+        for status, expected in (("killed", ("stopped", 120.0)), ("stopped", ("stopped", None)),
+                                 ("failed", ("failed", 120.0)), ("completed", ("ok", 120.0))):
+            for shape, record in notice_records(status, "21:22:00").items():
+                with self.subTest(status=status, shape=shape):
+                    self.main.unlink(missing_ok=True)
+                    self.launch_background_agent()
+                    cursor = self.store.steps(TASKDIR)["cursor"]
+                    self.append(record.replace("<task-id>b1<", "<task-id>aa<"))
+                    self.assertEqual(["t2"], [s["id"] for s in self.steps(since=cursor)])
+                    self.assertEqual((*expected, None), self.agent_state())
+
+    def test_a_subagent_resumed_after_its_notice_runs_again(self) -> None:
+        path = self.launch_background_agent()
+        self.append(notice_records("killed", "21:22:00")["queue"].replace("<task-id>b1<", "<task-id>aa<"))
+        self.assertEqual("stopped", self.step("t2")["status"])
+        self.append(rec("assistant", "21:30:00", call("s2", "Bash", command="make")), path)
+        self.assertEqual(("running", None, "Ran make"), self.agent_state())
+
+    def test_a_resumed_subagents_next_notice_settles_it_again(self) -> None:
+        path = self.launch_background_agent()
+        first = notice_records("completed", "21:22:00")["queue"].replace("<task-id>b1<", "<task-id>aa<")
+        self.append(first)
+        self.append(rec("assistant", "21:30:00", call("s2", "Bash", command="make")), path)
+        # The first notice is delivered again, later: that says nothing new.
+        self.append(first.replace("21:22:00", "21:31:00"))
+        self.assertEqual("running", self.step("t2")["status"])
+        second = notice_records("failed", "21:32:00")["queue"].replace("<task-id>b1<", "<task-id>aa<")
+        self.append(second)
+        self.assertEqual(("failed", 720.0, None), self.agent_state())
 
     def test_stopping_a_task_settles_its_command(self) -> None:
         self.backgrounded()
@@ -214,6 +267,29 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual((False, [], 0), self.window("18:00:00"))
         self.assertIsNone(self.store.detail(TASKDIR, "a", started=epoch("18:00:00")))
         self.assertEqual("", self.store.detail(TASKDIR, "a")["output"])
+
+    def test_an_earlier_runs_worker_still_writing_is_ignored(self) -> None:
+        self.transcript("run1", "09:00:00", "18:30:00", "a")
+        self.assertEqual((False, [], 0), self.window("18:00:00"))
+        self.assertEqual((False, [], 0), self.window("18:00:00", "18:10:00"))
+        self.transcript("run2", "18:00:05", "18:00:06", "b")
+        self.assertEqual((True, ["b"], 0), self.window("18:00:00"))
+
+    def test_a_transcript_with_no_time_yet_in_a_live_run_is_kept(self) -> None:
+        half = self.folder / "next.jsonl"
+        self.append('{"type": "queue', half)
+        os.utime(half, (epoch("18:00:05"),) * 2)
+        self.assertEqual((True, [], 0), self.window("18:00:00"))
+        self.append('-operation"}\n' + BASH.replace("21:20:09", "09:00:00"), half)
+        os.utime(half, (epoch("18:00:09"),) * 2)
+        self.assertEqual((False, [], 0), self.window("18:00:00"))
+
+    def test_an_idle_poll_of_a_live_run_reads_no_transcript(self) -> None:
+        self.transcript("own", "09:00:00", "09:30:00", "a")
+        self.transcript("older", "08:00:00", "09:30:00", "b")
+        cursor = self.store.steps(TASKDIR, started=epoch("08:59:00"))["cursor"]
+        with unittest.mock.patch.object(Path, "open", side_effect=AssertionError("opened")):
+            self.assertEqual([], self.store.steps(TASKDIR, since=cursor, started=epoch("08:59:00"))["steps"])
 
     def test_a_transcript_of_a_later_run_is_ignored(self) -> None:
         self.transcript("run1", "09:00:00", "09:05:00", "a")
