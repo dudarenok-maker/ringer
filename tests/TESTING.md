@@ -49,6 +49,9 @@ Models and sample counts, compact/expand, reconnect and empty states.
 Safe actions: run the Python suite and dependency-free Node checks. The preview
 command below creates its own temporary state, model database, active-run registry
 and logs. It launches no workers and never reads or modifies real run history.
+It does not isolate Open Engine's scripts: set `RINGER_OPEN_ENGINE_HOME` to an
+empty folder for steps 3 to 9, or an installed Open Engine with `oe-api.ps1`
+gives the preview working controls over the real queue.
 
 1. Run `RINGER_NO_SELF_UPDATE=1 python3 -m unittest discover -s tests -v`.
 2. Run `node tests/ringside_frontend_test.js` (Node is optional for the Python suite).
@@ -81,6 +84,57 @@ from `hud/`. The sync script must byte-copy `dashboard/ringside.html`,
 Compare the release binary to the bundle executable. The shared frontend's native
 transport/compact behavior has Node coverage; the native app was built, not
 interactively launched (the browser is Ringer's primary operator interface).
+
+## Ringside queue and lane controls
+
+Status: not yet run in a browser; the Node checks cover the logic
+
+Purpose: click every pause, resume and limit control against a real
+`oe-api.ps1` without touching the real queue.
+
+Safe actions: a scratch `USERPROFILE`, so Open Engine and Ringer keep every
+file under it, and a scratch port. Never use 8700. No scheduler runs, so nothing
+is launched. In PowerShell, from the Ringer checkout, with `$oe` set to an Open
+Engine checkout that has `bin\oe-api.ps1`:
+
+```powershell
+$scratch = Join-Path $env:TEMP "ringside-controls"
+New-Item -ItemType Directory -Force "$scratch\.open-engine" | Out-Null
+# Stands in for a scheduler that has read the limits; without it there are no
+# lane controls.
+'{"v":1,"pid":1,"tick_started_utc":"2026-01-01T00:00:00Z","total":6,"lanes":{},"paused":[]}' |
+  Set-Content "$scratch\.open-engine\controls-applied.json"
+$env:USERPROFILE = $scratch
+$env:RINGER_OPEN_ENGINE_HOME = $oe
+$env:RINGER_NO_SELF_UPDATE = "1"
+python .\ringer.py hud --port 8767 --no-open
+```
+
+Verification steps, at 1440 px, then 700 px and 400 px wide, on
+`http://127.0.0.1:8767`:
+
+1. Before any click there is no snapshot: the page says so and still lists every
+   lane with its buttons.
+2. **Pause queue**: press Cancel, then Escape (nothing changes), then pause with
+   a reason. The banner shows it. **Resume queue** asks first and shows it.
+3. Pause a lane with no reason and resume it: no question. Again with a reason
+   such as `<img src=x>`: it shows as text, and Resume asks first.
+4. Set the total and one lane's limit, then **Reset**. Each control is disabled
+   while it is saved and shows `applies at the next check`. Local lanes have no
+   picker.
+5. Keyboard only: Tab reaches every control with a visible outline, Enter opens
+   and confirms the dialog, and focus returns to the same control afterwards.
+   Open a picker with Enter or Space, choose with the arrows, confirm.
+6. Leave a picker open for ten seconds: it stays open.
+7. Overwrite `lane-pauses.json` with `x` and act once: the error shows with
+   **Reset paused lanes**, which lists the lanes before doing anything.
+8. Open a local file holding
+   `<iframe src="http://127.0.0.1:8767" style="width:100%;height:600px">`: the
+   framed page shows the lanes and `Open Ringside in its own tab to use the
+   controls`, with no button or picker in the lane panel.
+
+Cleanup: Ctrl-C the server, close that PowerShell window and delete the scratch
+folder.
 
 ## Ringside worker pages
 

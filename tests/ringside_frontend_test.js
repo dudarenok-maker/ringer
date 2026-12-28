@@ -75,6 +75,7 @@ function environment(payload, native = false, globals = {}) {
     docEvents = {},
     timers = [],
     calls = [],
+    posts = [],
     timeouts = [];
   const el = (id) => {
     if (!elements.has(id)) elements.set(id, new Element());
@@ -134,7 +135,15 @@ function environment(payload, native = false, globals = {}) {
       },
       fetch: async (url, options) => {
         calls.push(url);
-        const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
+        let resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
+        if (options?.method === "POST") {
+          posts.push({
+            url: resource,
+            type: options.headers["Content-Type"],
+            body: JSON.parse(options.body),
+          });
+          resource = `POST ${resource}`;
+        }
         const value = payload[resource];
         if (value instanceof Error) throw value;
         if (typeof value?.then === "function" && options?.signal)
@@ -142,7 +151,11 @@ function environment(payload, native = false, globals = {}) {
         return {
           ok: value !== undefined,
           status: value === undefined ? 404 : 200,
-          json: async () => value,
+          // A body that stops arriving part way fails to parse.
+          json: async () => {
+            if (value?.cutOff) throw new SyntaxError("Unexpected end of JSON");
+            return value;
+          },
           text: async () => String(value),
         };
       },
@@ -156,13 +169,17 @@ function environment(payload, native = false, globals = {}) {
   );
   return {
     el,
+    document,
     timers,
     calls,
+    posts,
     window,
     timeouts,
     expire: () => timeouts.forEach((t) => t.fire()),
     click: (dataset) =>
       docEvents.click({ target: { closest: () => ({ dataset }) } }),
+    // A picker drawn as HTML: the page hears it on the document, like a click.
+    pick: (dataset, value) => docEvents.change({ target: { dataset, value } }),
     input: (id, value) => el(id).events.input({ target: { value } }),
     change: (id, value) => el(id).events.change({ target: { value } }),
     nativeRuns: (value = payload["/api/runs"]) => applyNative(value),
@@ -1314,11 +1331,703 @@ function dashboardArtifactFrame() {
   }
 }
 
+// Pausing, resuming and limits for the queue and lanes.
+const ago = (minutes) => new Date(Date.now() - minutes * 60000).toISOString();
+const later = new Date(Date.now() + 2 * 3600000).toISOString();
+const held = () => {
+  let release;
+  const promise = new Promise((resolve) => (release = resolve));
+  return { promise, release };
+};
+function controlsFixture(change = () => {}) {
+  const tick = { running: true, pid: 7, started: ago(10) };
+  const applied = {
+    v: 1,
+    pid: 7,
+    tick_started_utc: tick.started,
+    total: 6,
+    lanes: {
+      claude: 4,
+      "claude-opus": 2,
+      "cline-glm": 4,
+      "cline-qwen-cloud": 4,
+      "cline-qwen-local": 1,
+    },
+    paused: ["cline-glm"],
+  };
+  const pause = { reason: "account expired", by: "mike", at: ago(60) };
+  const row = (engine, extra) => ({
+    engine,
+    state: "idle",
+    active: null,
+    tickets: [],
+    max: 4,
+    operator_pause: null,
+    park_kind: null,
+    paused_until: null,
+    ...extra,
+  });
+  const lanes = {
+    generated_utc: ago(1),
+    lanes: [
+      row("claude", {
+        state: "running",
+        active: "running",
+        tickets: [6500, 6510],
+      }),
+      row("claude-opus", { max: 2 }),
+      row("cline-glm", { state: "paused", operator_pause: pause }),
+      row("cline-qwen-cloud", {
+        state: "paused",
+        park_kind: "credit",
+        paused_until: later,
+      }),
+      row("cline-qwen-local", { max: 1 }),
+    ],
+    queue_paused: null,
+    total_max: 6,
+    running_total: 4,
+    auto_cloud_available: true,
+    controls_error: [],
+    controls_applied: applied,
+    tick,
+  };
+  const lane = (name, extra) => ({
+    lane: name,
+    tier: "cloud",
+    max: 4,
+    default: 4,
+    fixed: false,
+    pause: null,
+    park: null,
+    ...extra,
+  });
+  const state = {
+    queue: { paused: false, reason: "", by: "", at: null, corrupt: false },
+    total: { max: 6, default: 6 },
+    lanes: [
+      lane("claude"),
+      lane("claude-opus", { max: 2, default: 2 }),
+      lane("cline-glm", { pause }),
+      lane("cline-qwen-cloud", {
+        park: { kind: "credit", until: later, reason: "credit" },
+      }),
+      lane("cline-qwen-local", {
+        tier: "local",
+        max: 1,
+        default: 1,
+        fixed: true,
+      }),
+    ],
+    auto_cloud_available: true,
+    errors: [],
+    applied,
+    tick,
+  };
+  const check =
+    'python oe-check-result.py --repo "dudarenok-maker/Castwright" --issue 6500';
+  const payload = {
+    "/api/runs": {
+      runs: [
+        {
+          run_id: "oe",
+          run_name: "open-engine-claude",
+          state: "live",
+          tasks: [{ key: "a", status: "running", check }],
+        },
+      ],
+      features: ["oe_queue", "oe_lanes"],
+    },
+    "/api/library": { artifacts: {} },
+    "/api/lanes": lanes,
+    "/api/oe/state": { v: 1, ok: true, changed: false, message: "", state },
+    "POST /api/oe/action": {
+      v: 1,
+      ok: true,
+      changed: true,
+      message: "done",
+      state,
+    },
+  };
+  change({ payload, lanes, state, tick, applied });
+  // Open Engine's state answer and its snapshot describe the same box.
+  lanes.lanes.forEach((row, i) => {
+    Object.assign(state.lanes[i], {
+      pause: row.operator_pause,
+      max: row.max,
+    });
+  });
+  const queue = lanes.queue_paused;
+  state.queue = {
+    paused: Boolean(queue),
+    reason: queue?.reason || "",
+    at: queue?.paused_at || null,
+    corrupt: false,
+  };
+  state.total.max = lanes.total_max;
+  state.errors = lanes.controls_error;
+  state.auto_cloud_available = lanes.auto_cloud_available;
+  return { payload, lanes, state, tick, applied };
+}
+async function controlsPage(change, globals) {
+  const fixture = controlsFixture(change);
+  const env = environment(fixture.payload, false, globals);
+  await settle();
+  const html = () => env.el("lanes-panel").innerHTML;
+  const lane = (name) => {
+    const found = html()
+      .split('<li class="oe-lane ')
+      .find((part) => part.includes(`>${name}</span>`));
+    assert.ok(found, `no row for ${name}`);
+    return found.split("</li>")[0];
+  };
+  const poll = async () => {
+    env.timers.find((t) => t.ms === 5000).fn();
+    await settle();
+  };
+  const dialog = env.el("oe-dialog");
+  // What the browser does when a dialog button submits it, or Escape closes it.
+  const answer = async (value, reason = "") => {
+    assert.equal(dialog.open, true, "no dialog is open");
+    env.el("oe-reason").value = reason;
+    dialog.returnValue = value;
+    dialog.open = false;
+    dialog.events.close();
+    await settle();
+  };
+  const click = async (dataset) => {
+    env.click(dataset);
+    await settle();
+  };
+  const pick = async (dataset, value) => {
+    env.pick(dataset, value);
+    await settle();
+  };
+  const sent = () => env.posts.map((post) => post.body);
+  const stateReads = () =>
+    env.calls.filter((c) => c === "/api/oe/state").length;
+  return {
+    ...fixture,
+    env,
+    html,
+    lane,
+    poll,
+    dialog,
+    answer,
+    click,
+    pick,
+    sent,
+    stateReads,
+  };
+}
+const controlTags = (html) => html.match(/<(button|select)\b[^>]*>/g) || [];
+// Posts come from another realm: compare them as plain data.
+const same = (actual, expected) =>
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected);
+
+async function controlRows() {
+  const page = await controlsPage();
+  const { html, lane } = page;
+  assert.match(html(), /Queue: <strong>running<\/strong>/);
+  assert.match(html(), />Pause queue</);
+  assert.match(html(), /Running 4 of max/);
+  assert.equal((html().match(/<li class="oe-lane /g) || []).length, 5);
+  assert.match(
+    lane("claude"),
+    /running <a[^>]*issues\/6500"[^>]*>#6500<\/a> #6510/,
+  );
+  assert.match(lane("claude"), />Pause<\/button>/);
+  assert.match(lane("claude"), /<select[^>]*data-oe-max="claude"/);
+  assert.match(lane("claude"), /<option value="4" selected>4</);
+  assert.match(lane("claude-opus"), />idle</);
+  assert.match(lane("claude-opus"), />Reset to 2</);
+  assert.match(lane("cline-glm"), />paused by you: account expired</);
+  assert.match(lane("cline-glm"), />Resume<\/button>/);
+  assert.match(lane("cline-qwen-cloud"), /out of credit until /);
+  assert.doesNotMatch(lane("cline-qwen-cloud"), /Resume/);
+  assert.doesNotMatch(lane("cline-qwen-local"), /<select/);
+  assert.match(lane("cline-qwen-local"), /max 1/);
+  assert.match(lane("cline-qwen-local"), />Pause<\/button>/);
+  assert.doesNotMatch(html(), /asked |next check|older code|\bpark/i);
+  assert.doesNotMatch(html(), /nowhere to go|its own tab/);
+  // The one state read tells which lanes are fixed; polls start no processes.
+  await page.poll();
+  await page.poll();
+  assert.equal(page.stateReads(), 1);
+  same(page.sent(), []);
+
+  const busy = await controlsPage(({ lanes }) => {
+    Object.assign(lanes.lanes[0], {
+      state: "paused",
+      operator_pause: { reason: "", by: "mike", at: ago(1) },
+    });
+    Object.assign(lanes.lanes[1], { flag_kind: "handoff", state: "failing" });
+    lanes.auto_cloud_available = false;
+  });
+  assert.match(busy.lane("claude"), /paused - finishing <a[^>]*>#6500<\/a> #6510/);
+  assert.match(busy.lane("claude"), />paused by you</);
+  assert.match(busy.lane("claude-opus"), /^state-handoff"/);
+  assert.match(busy.lane("claude-opus"), />handed off its last 3 runs</);
+  assert.match(busy.html(), /auto-\* tickets have nowhere to go/);
+}
+
+async function controlActions() {
+  const page = await controlsPage();
+  const { click, pick, answer, sent, env } = page;
+  await click({ oe: "queue" });
+  await answer("cancel", "ignored");
+  await click({ oe: "queue" });
+  await answer("");
+  same(sent(), []);
+  await click({ oe: "queue" });
+  await answer("ok", "x");
+  await click({ oe: "queue" });
+  await answer("ok", "");
+  await click({ oe: "pause", lane: "claude" });
+  await answer("ok", "why");
+  await pick({ oeMax: "claude" }, "3");
+  await pick({ oeMax: "claude" }, "reset");
+  await pick({ oeMax: "" }, "8");
+  await pick({ oeMax: "" }, "reset");
+  same(sent(), [
+    { action: "queue.pause", args: { reason: "x" } },
+    { action: "queue.pause", args: { reason: "" } },
+    { action: "lane.pause", args: { lane: "claude", reason: "why" } },
+    { action: "limits.set", args: { lane: "claude", max: 3 } },
+    { action: "limits.set", args: { lane: "claude", max: null } },
+    { action: "limits.set", args: { total: 8 } },
+    { action: "limits.set", args: { total: null } },
+  ]);
+  for (const post of env.posts) {
+    assert.equal(post.url, "/api/oe/action");
+    assert.equal(post.type, "application/json");
+  }
+  // Resume with a reason asks first and shows it.
+  env.posts.length = 0;
+  await click({ oe: "resume", lane: "cline-glm" });
+  same(sent(), []);
+  assert.match(env.el("oe-dialog-message").textContent, /account expired/);
+  await answer("cancel");
+  same(sent(), []);
+  await click({ oe: "resume", lane: "cline-glm" });
+  await answer("ok");
+  same(sent(), [{ action: "lane.resume", args: { lane: "cline-glm" } }]);
+  // Without one it does not ask.
+  const quiet = await controlsPage(({ lanes }) => {
+    lanes.lanes[2].operator_pause.reason = "";
+    lanes.queue_paused = { paused_at: ago(5), reason: "" };
+  });
+  assert.match(quiet.html(), /Queue: <strong>paused<\/strong>/);
+  assert.match(quiet.html(), />Resume queue</);
+  await quiet.click({ oe: "resume", lane: "cline-glm" });
+  await quiet.click({ oe: "queue" });
+  assert.equal(Boolean(quiet.dialog.open), false);
+  same(quiet.sent(), [
+    { action: "lane.resume", args: { lane: "cline-glm" } },
+    { action: "queue.resume", args: {} },
+  ]);
+}
+
+// What the page shows is what the server confirmed.
+async function controlFeedback() {
+  const reply = held();
+  const page = await controlsPage(({ payload }) => {
+    payload["POST /api/oe/action"] = reply.promise;
+  });
+  const { html, lane, pick, click, poll, env } = page;
+  let focused = 0;
+  env.el("lanes-panel").querySelectorAll = (selector) =>
+    selector === "[data-focus]"
+      ? [{ dataset: { focus: "oe:max:claude" }, focus: () => focused++ }]
+      : [];
+  await pick({ oeMax: "claude" }, "3");
+  const allOff = () => {
+    const tags = controlTags(html());
+    assert.ok(tags.length > 8);
+    for (const tag of tags) assert.match(tag, / disabled/);
+    assert.match(lane("claude"), /<option value="4" selected>4</);
+  };
+  allOff();
+  page.lanes.running_total = 5;
+  await poll();
+  assert.match(html(), /Running 5 of max/);
+  allOff();
+  await click({ oe: "queue" });
+  await pick({ oeMax: "claude" }, "2");
+  assert.equal(env.posts.length, 1);
+  assert.equal(Boolean(page.dialog.open), false);
+  reply.release({
+    v: 1,
+    ok: false,
+    error: { code: "busy", message: "the <img src=x> file is busy" },
+  });
+  await settle();
+  assert.match(
+    lane("claude"),
+    /class="oe-note error"[^>]*>the &lt;img src=x&gt; file is busy</,
+  );
+  assert.doesNotMatch(lane("claude-opus"), /oe-note/);
+  assert.match(lane("claude"), /<option value="4" selected>4</);
+  for (const tag of controlTags(html())) assert.doesNotMatch(tag, / disabled/);
+  assert.equal(focused, 1);
+
+  // A success draws the answer's state until a newer snapshot arrives.
+  const done = await controlsPage(({ payload, state }) => {
+    const after = structuredClone(state);
+    after.lanes[0].max = 3;
+    after.lanes[0].pause = { reason: "tea", by: "ringside", at: ago(0) };
+    payload["POST /api/oe/action"] = {
+      v: 1,
+      ok: true,
+      changed: true,
+      message: "claude paused",
+      state: after,
+    };
+  });
+  const reads = () => done.env.calls.filter((c) => c === "/api/lanes").length;
+  const before = reads();
+  await done.pick({ oeMax: "claude" }, "3");
+  assert.equal(reads(), before + 1, "no re-fetch after a success");
+  assert.match(done.lane("claude"), /<option value="3" selected>3</);
+  assert.match(done.lane("claude"), /paused - finishing/);
+  assert.match(done.lane("claude"), />paused by you: tea</);
+  assert.match(done.lane("claude"), />claude paused</);
+  assert.match(done.lane("claude"), /asked 3, using 4/);
+  // A snapshot written since then wins, so a change made elsewhere shows.
+  done.lanes.generated_utc = new Date(Date.now() + 1000).toISOString();
+  await done.poll();
+  assert.match(done.lane("claude"), /<option value="4" selected>4</);
+  assert.doesNotMatch(done.lane("claude"), /paused - finishing/);
+
+  // An unknown result, a dropped connection or a cut-off body: say the result
+  // is unknown, read the state again, and do not send the action again.
+  for (const lost of [
+    { v: 1, ok: false, error: { code: "unknown_result", message: "no idea" } },
+    new Error("connection reset"),
+    { cutOff: true },
+  ]) {
+    const unsure = await controlsPage(({ payload }) => {
+      payload["POST /api/oe/action"] = lost;
+    });
+    unsure.state.lanes[0].max = 7;
+    await unsure.pick({ oeMax: "claude" }, "7");
+    await unsure.poll();
+    assert.equal(unsure.sent().length, 1);
+    assert.equal(unsure.stateReads(), 2);
+    assert.match(unsure.lane("claude"), /<option value="7" selected>7</);
+    const note = unsure.lane("claude").match(/class="oe-note error"[^>]*>([^<]*)/);
+    assert.match(note[1], /no idea|result is unknown/);
+    assert.doesNotMatch(note[1], /fail/i);
+  }
+}
+
+// Answers can arrive in another order than they were asked for.
+async function lateAnswers() {
+  // A poll answered late does not undo what a newer one showed.
+  const late = await controlsPage();
+  const reply = held();
+  const old = structuredClone(late.lanes);
+  late.payload["/api/lanes"] = reply.promise;
+  await late.poll();
+  late.payload["/api/lanes"] = { ...late.lanes, running_total: 2 };
+  await late.poll();
+  reply.release(old);
+  await settle();
+  assert.match(late.html(), /Running 2 of max/);
+
+  // Nor does a state read asked before an action finished: a Resume is not
+  // followed by an older "paused".
+  for (const outcome of ["ok", "lost"]) {
+    const first = held();
+    const page = await controlsPage(({ payload }) => {
+      payload["/api/oe/state"] = first.promise;
+    });
+    const before = structuredClone(page.state);
+    const after = structuredClone(page.state);
+    after.lanes[2].pause = null;
+    const read = { v: 1, ok: true, state: after };
+    page.payload["/api/oe/state"] = read;
+    page.payload["POST /api/oe/action"] =
+      outcome === "ok" ? read : new Error("connection reset");
+    await page.click({ oe: "resume", lane: "cline-glm" });
+    await page.answer("ok");
+    assert.match(page.lane("cline-glm"), />Pause<\/button>/);
+    first.release({ v: 1, ok: true, state: before });
+    await settle();
+    await page.poll();
+    assert.match(page.lane("cline-glm"), />Pause<\/button>/, outcome);
+    assert.doesNotMatch(page.lane("cline-glm"), /paused by you/);
+  }
+
+  // A poll asked before the action finished cannot bring the pause back either.
+  const slow = await controlsPage();
+  const poll = held();
+  const stale = structuredClone(slow.lanes);
+  stale.generated_utc = new Date(Date.now() + 1000).toISOString();
+  slow.payload["/api/lanes"] = poll.promise;
+  await slow.poll();
+  const after = structuredClone(slow.state);
+  after.lanes[2].pause = null;
+  slow.payload["POST /api/oe/action"] = { v: 1, ok: true, state: after };
+  slow.payload["/api/lanes"] = new Error("down");
+  await slow.click({ oe: "resume", lane: "cline-glm" });
+  await slow.answer("ok");
+  poll.release(stale);
+  await settle();
+  assert.match(slow.lane("cline-glm"), />Pause<\/button>/);
+
+  // The one state read is newer than the snapshot it arrives after.
+  const newer = await controlsPage(({ payload, state }) => {
+    const now = structuredClone(state);
+    now.lanes[0].pause = { reason: "just now", by: "mike", at: ago(0) };
+    payload["/api/oe/state"] = { v: 1, ok: true, state: now };
+  });
+  assert.match(newer.lane("claude"), />paused by you: just now</);
+
+  // A poll does not redraw under an open picker.
+  const open = await controlsPage();
+  const picker = { dataset: {}, matches: (s) => s === ":open" };
+  open.env.el("lanes-panel").contains = (node) => node === picker;
+  open.env.document.activeElement = picker;
+  const shown = open.html();
+  open.lanes.running_total = 1;
+  await open.poll();
+  assert.equal(open.html(), shown);
+  open.env.document.activeElement = null;
+  await open.poll();
+  assert.match(open.html(), /Running 1 of max/);
+}
+
+async function appliedNotes() {
+  const noteFor = async (change) => {
+    const page = await controlsPage(change);
+    return page.lane("claude").match(/<p class="oe-note">([^<]*)</)?.[1] || "";
+  };
+  const asked = (more) => (fixture) => {
+    fixture.lanes.lanes[0].max = 3;
+    more?.(fixture);
+  };
+  assert.equal(await noteFor(), "");
+  assert.equal(await noteFor(asked()), "asked 3, using 4");
+  for (const change of [
+    ({ lanes }) => (lanes.controls_applied = null),
+    ({ tick }) => (tick.running = false),
+    // Too young to say it runs older code.
+    ({ tick }) => Object.assign(tick, { pid: 8, started: ago(1) }),
+  ])
+    assert.equal(await noteFor(asked(change)), "applies at the next check");
+  for (const change of [
+    ({ tick }) => (tick.pid = 8),
+    // The same process id, but not the same process.
+    ({ tick }) => (tick.started = ago(9)),
+  ])
+    assert.equal(
+      await noteFor(asked(change)),
+      "the running check is on older code",
+    );
+  // Start times agree to the second.
+  assert.equal(
+    await noteFor(
+      asked(({ applied, tick }) => {
+        applied.tick_started_utc = new Date(
+          Date.parse(tick.started) + 900,
+        ).toISOString();
+      }),
+    ),
+    "asked 3, using 4",
+  );
+  // A pause the scheduler has not read yet says so too.
+  const pausing = await noteFor(({ lanes }) => {
+    lanes.lanes[0].operator_pause = { reason: "r", by: "mike", at: ago(0) };
+  });
+  assert.equal(pausing, "applies at the next check");
+  const total = await controlsPage(({ lanes }) => (lanes.total_max = 3));
+  assert.match(total.html(), /asked 3, using 6/);
+}
+
+async function controlAvailability() {
+  const features = (list) => (fixture) => {
+    fixture.payload["/api/runs"].features = list;
+  };
+  const none = await controlsPage(features([]));
+  same(controlTags(none.html()), []);
+  assert.match(none.html(), /class="lane-chip /);
+  assert.equal(none.stateReads(), 0);
+  await none.click({ oe: "queue" });
+  await none.pick({ oeMax: "claude" }, "3");
+  assert.equal(Boolean(none.dialog.open), false);
+  same(none.sent(), []);
+
+  const queueOnly = await controlsPage(features(["oe_queue"]));
+  assert.equal(controlTags(queueOnly.html()).length, 1);
+  assert.match(queueOnly.html(), />Pause queue</);
+  assert.equal(
+    (queueOnly.html().match(/<li class="oe-lane /g) || []).length,
+    5,
+  );
+  await queueOnly.click({ oe: "pause", lane: "claude" });
+  await queueOnly.pick({ oeMax: "claude" }, "3");
+  assert.equal(Boolean(queueOnly.dialog.open), false);
+  same(queueOnly.sent(), []);
+
+  const fixture = controlsFixture();
+  const native = environment(fixture.payload, true);
+  native.nativeRuns();
+  await settle();
+  same(controlTags(native.el("lanes-panel").innerHTML), []);
+  native.click({ oe: "queue" });
+  await settle();
+  same(native.posts, []);
+
+  // No snapshot: the state is asked for once, so Resume stays in reach.
+  for (const missing of [{ generated_utc: null, lanes: [] }, {}]) {
+    const bare = await controlsPage(({ payload }) => {
+      payload["/api/lanes"] = missing;
+    });
+    await bare.poll();
+    assert.equal(bare.stateReads(), 1);
+    assert.match(bare.lane("cline-glm"), />Resume<\/button>/);
+    assert.match(bare.html(), /Queue: <strong>running<\/strong>/);
+    assert.match(bare.html(), /No status snapshot/);
+    assert.doesNotMatch(bare.html(), />idle</);
+    await bare.click({ oe: "resume", lane: "cline-glm" });
+    await bare.answer("ok");
+    assert.equal(bare.sent()[0].action, "lane.resume");
+  }
+  // Nothing answers: Resume queue is still there.
+  const dark = await controlsPage(({ payload }) => {
+    payload["/api/lanes"] = {};
+    payload["/api/oe/state"] = {
+      v: 1,
+      ok: false,
+      error: { code: "internal", message: "broken <b>" },
+    };
+  });
+  assert.match(dark.html(), /Queue: <strong>unknown<\/strong>/);
+  assert.match(dark.html(), />Resume queue</);
+  assert.match(dark.html(), />Pause queue</);
+  assert.match(dark.html(), /broken &lt;b&gt;/);
+
+  const stale = await controlsPage(({ lanes }) => {
+    lanes.generated_utc = ago(30);
+  });
+  assert.match(stale.html(), /stale - last updated 30m ago/);
+  assert.ok(controlTags(stale.html()).length > 8);
+  for (const tag of controlTags(stale.html()))
+    assert.doesNotMatch(tag, / disabled/);
+}
+
+// A framing page could trick a click, so a framed page offers no control.
+async function framedPage() {
+  const windows = [
+    { top: {}, self: {}, location: {} },
+    {
+      self: {},
+      location: {},
+      get top() {
+        throw new Error("blocked");
+      },
+    },
+  ];
+  for (const window of windows) {
+    const page = await controlsPage(() => {}, { window });
+    same(controlTags(page.html()), []);
+    assert.match(
+      page.html(),
+      /Open Ringside in its own tab to use the controls/,
+    );
+    assert.match(page.lane("claude"), /running /);
+    assert.match(page.lane("cline-glm"), /paused by you: account expired/);
+    for (const click of [
+      { oe: "queue" },
+      { oe: "pause", lane: "claude" },
+      { oe: "resume", lane: "cline-glm" },
+      { oe: "reset", file: "limits" },
+    ])
+      await page.click(click);
+    await page.pick({ oeMax: "claude" }, "3");
+    await page.pick({ oeMax: "" }, "3");
+    assert.equal(Boolean(page.dialog.open), false);
+    same(page.sent(), []);
+  }
+  const own = {};
+  const top = await controlsPage(() => {}, {
+    window: { top: own, self: own, location: {} },
+  });
+  assert.ok(controlTags(top.html()).length);
+  assert.doesNotMatch(top.html(), /its own tab/);
+}
+
+async function controlErrors() {
+  const errors = [
+    {
+      file: "lane-pauses.json",
+      message: "lane-pauses.json is unreadable <img src=x>",
+      command: "oe controls reset pauses",
+    },
+    {
+      file: "lane-limits.json",
+      message: "lane-limits.json is unreadable",
+      command: "oe controls reset limits",
+    },
+  ];
+  const page = await controlsPage(({ lanes }) => {
+    lanes.controls_error = errors;
+  });
+  assert.match(page.html(), /lane-pauses\.json is unreadable &lt;img src=x&gt;/);
+  assert.match(page.html(), /oe controls reset pauses/);
+  await page.click({ oe: "reset", file: "limits" });
+  same(page.sent(), [{ action: "controls.reset", args: { file: "limits" } }]);
+  page.env.posts.length = 0;
+  page.payload["POST /api/oe/action"] = {
+    v: 1,
+    ok: false,
+    error: {
+      code: "needs_confirm",
+      message: "These lanes will become available.",
+      lanes: ["claude", "cline-glm"],
+    },
+  };
+  await page.click({ oe: "reset", file: "pauses" });
+  assert.match(
+    page.env.el("oe-dialog-message").textContent,
+    /become available\.[\s\S]*claude, cline-glm/,
+  );
+  await page.answer("cancel");
+  same(page.sent(), [{ action: "controls.reset", args: { file: "pauses" } }]);
+  page.env.posts.length = 0;
+  await page.click({ oe: "reset", file: "pauses" });
+  await page.answer("ok");
+  same(page.sent(), [
+    { action: "controls.reset", args: { file: "pauses" } },
+    { action: "controls.reset", args: { file: "pauses", confirm: true } },
+  ]);
+
+  // Every reason from the server is escaped.
+  const bad = "<img src=x>";
+  const hostile = await controlsPage(({ lanes }) => {
+    lanes.queue_paused = { paused_at: ago(1), reason: bad };
+    lanes.lanes[2].operator_pause.reason = bad;
+    Object.assign(lanes.lanes[3], { park_reason: bad, paused_via: bad });
+    lanes.lanes[4].engine = bad;
+  });
+  assert.doesNotMatch(hostile.html(), /<img/);
+  assert.match(hostile.html(), /paused by you: &lt;img src=x&gt;/);
+}
+
 (async () => {
   dashboardArtifactFrame();
   stylesheet();
   await healthPanel();
   await laneStrip();
+  await controlRows();
+  await controlActions();
+  await controlFeedback();
+  await lateAnswers();
+  await appliedNotes();
+  await controlAvailability();
+  await framedPage();
+  await controlErrors();
   const env = environment(data);
   await settle();
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);
@@ -1569,7 +2278,7 @@ function dashboardArtifactFrame() {
   await detailRequests();
   await searchesAndChecks();
   console.log(
-    "PASS: activity trail, ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
+    "PASS: lane controls, activity trail, ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
   );
 })().catch((error) => {
   console.error(error);

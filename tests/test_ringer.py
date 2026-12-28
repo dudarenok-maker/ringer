@@ -1405,7 +1405,8 @@ def ringside_function(name: str) -> str:
         match = re.search(rf"  {re.escape(signature)}\(.*?\n  \}}\n", source, re.S)
         assert match is not None, f"could not extract {signature}() from ringside.js"
         parts.append(match.group(0))
-    return "\n".join([helpers, "const bridge = undefined;", *parts])
+    stubs = "const bridge = undefined; const state = { features: [] };"
+    return "\n".join([helpers, stubs, *parts])
 
 
 class LanesPanelMarkupTests(unittest.TestCase):

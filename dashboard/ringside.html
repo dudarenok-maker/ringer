@@ -266,14 +266,30 @@ Loading log…</pre
           three, and models every fifteen seconds while visible.
         </p>
         <p class="meta">
-          Open Engine lanes refresh every fifteen seconds and its health every
-          five minutes, even when automatic refresh is off.
+          Open Engine lanes refresh every five seconds and its health every five
+          minutes, even when automatic refresh is off.
         </p>
         <p class="meta">
           Press Escape to return from logs or leave compact view. Task buttons
           work with Tab and Enter.
         </p>
         <button>Done</button>
+      </form>
+    </dialog>
+    <dialog id="oe-dialog" aria-labelledby="oe-dialog-title">
+      <form method="dialog">
+        <h2 id="oe-dialog-title"></h2>
+        <p id="oe-dialog-message"></p>
+        <label id="oe-reason-row"
+          >Reason (optional)<input
+            id="oe-reason"
+            maxlength="300"
+            autocomplete="off"
+        /></label>
+        <div class="oe-dialog-buttons">
+          <button id="oe-dialog-ok" value="ok">OK</button
+          ><button value="cancel">Cancel</button>
+        </div>
       </form>
     </dialog>
     <dialog
