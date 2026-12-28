@@ -3723,6 +3723,7 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
             mtime = path.stat().st_mtime
         except OSError:
             mtime = 0.0
+        data = mark_if_dead(path, data, mtime)
         entries.append(
             {
                 "run_id": data.get("run_id", path.stem),
@@ -5822,14 +5823,19 @@ def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, A
         data = read_json_object(path, {})
         if not data:
             continue
-        if run_is_dead(data, path_mtime(path)):
-            # It may have finished between the read and the check.
-            data = read_json_object(path, data)
-            if not data.get("finished"):
-                # Said in this answer only; the file stays as the run left it.
-                data["state"] = "died"
-        runs.append(data)
+        runs.append(mark_if_dead(path, data, path_mtime(path)))
     return runs
+
+
+def mark_if_dead(path: Path, state: dict[str, Any], written: float) -> dict[str, Any]:
+    """A run's recorded state, saying "died" when its Ringer is gone."""
+    if run_is_dead(state, written):
+        # It may have finished between the read and the check.
+        state = read_json_object(path, state)
+        if not state.get("finished"):
+            # Said in this answer only; the file stays as the run left it.
+            state["state"] = "died"
+    return state
 
 
 # An unfinished run whose process cannot be identified, and whose pid exists, is
@@ -11994,9 +12000,13 @@ async def run_manifest(
 
 
 def hud_is_alive(port: int) -> bool:
+    """True when a persistent Ringside server answers on the port.
+
+    It asks for the page itself, which every version serves and which does not
+    slow down as runs accumulate, as /api/runs does."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=0.4) as response:
-            return response.status == 200
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.4) as response:
+            return response.status == 200 and b"<title>Ringside</title>" in response.read(4096)
     except Exception:
         return False
 
