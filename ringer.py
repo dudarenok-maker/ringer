@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
-# ringer_pid.py is a sibling module; -I, -P, PYTHONSAFEPATH and by-path loaders
+# ringer_pid.py and ringer_activity.py are sibling modules; -I, -P, PYTHONSAFEPATH and by-path loaders
 # do not put this file's directory on sys.path, so do it explicitly.
 _RINGER_DIR = str(Path(__file__).resolve().parent)
 if _RINGER_DIR not in sys.path:
@@ -56,7 +56,18 @@ except ModuleNotFoundError as _exc:  # pragma: no cover - exercised via subproce
         raise
     raise SystemExit(
         f"ringer.py needs its sibling ringer_pid.py next to it (looked in {_RINGER_DIR}); "
-        "copy both files together, or reinstall from a full checkout."
+        "copy all of ringer.py, ringer_pid.py and ringer_activity.py together, "
+        "or reinstall from a full checkout."
+    ) from None
+try:
+    from ringer_activity import ActivityStore
+except ModuleNotFoundError as _exc:  # pragma: no cover - exercised via subprocess in tests.
+    if _exc.name != "ringer_activity":
+        raise
+    raise SystemExit(
+        f"ringer.py needs its sibling ringer_activity.py next to it (looked in {_RINGER_DIR}); "
+        "copy all of ringer.py, ringer_pid.py and ringer_activity.py together, "
+        "or reinstall from a full checkout."
     ) from None
 
 
@@ -140,7 +151,8 @@ function update(states) {
 # ---------------------------------------------------------------------------
 # One-request context packet selection
 # Inlined here (not a separate module) to keep Ringer standard-library-only;
-# the only sibling module is ringer_pid.py, the pid-liveness probe.
+# the only sibling modules are ringer_pid.py, the pid-liveness probe, and
+# ringer_activity.py, the Ringside transcript reader.
 # ---------------------------------------------------------------------------
 
 SUPPORTED_SUFFIXES = {
@@ -2245,6 +2257,7 @@ class TaskRuntime:
     status: str = "queued"
     spec_short: str = ""
     attempts: int = 0
+    attempt_started_at: datetime | None = None
     started_at_monotonic: float | None = None
     ended_at_monotonic: float | None = None
     worker_pid: int | None = None
@@ -2364,6 +2377,9 @@ class StateWriter:
         self.state_dir = state_dir
         self.path = path or (state_dir / "runs" / f"{run_id}.json")
         self.pid = os.getpid()
+        # With the pid, tells this process from a later one that reuses it.
+        self.pid_start = process_start_time(self.pid)
+        self.pid_boot = process_boot_id()
         self.port: int | None = None
         self.finished = False
         self.summary: dict[str, int] | None = None
@@ -2475,6 +2491,9 @@ class StateWriter:
                     "elapsed_s": round(runtime.elapsed_s(now), 1),
                     "tokens": runtime.tokens,
                     "attempts": runtime.attempts,
+                    "attempt_started_at": (
+                        runtime.attempt_started_at.isoformat() if runtime.attempt_started_at else None
+                    ),
                     "children": ProcessTree.count_named_descendants(
                         runtime.worker_pid, children, commands, process_name
                     ),
@@ -2502,6 +2521,8 @@ class StateWriter:
                 "identity": self.identity,
                 "state": "finished" if self.finished else "live",
                 "pid": self.pid,
+                "pid_start": self.pid_start,
+                "pid_boot": self.pid_boot,
                 "port": self.port,
                 "dashboard_port": self.port,
                 "max_parallel": self.max_parallel,
@@ -5694,6 +5715,7 @@ def send_response_body(
     *,
     content_type: str,
     no_store: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> None:
     try:
         handler.send_response(status)
@@ -5705,6 +5727,8 @@ def send_response_body(
             handler.send_header("Vary", "Origin")
         if no_store:
             handler.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            handler.send_header(name, value)
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
         handler.wfile.write(body)
@@ -5776,9 +5800,43 @@ def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, A
     runs: list[dict[str, Any]] = []
     for path in paths[:limit]:
         data = read_json_object(path, {})
-        if data:
-            runs.append(data)
+        if not data:
+            continue
+        if run_is_dead(data, path_mtime(path)):
+            # It may have finished between the read and the check.
+            data = read_json_object(path, data)
+            if not data.get("finished"):
+                # Said in this answer only; the file stays as the run left it.
+                data["state"] = "died"
+        runs.append(data)
     return runs
+
+
+# An unfinished run whose process cannot be identified, and whose pid exists, is
+# taken for dead only once its state file is this old: a live run rewrites it
+# every second, but a slow disk, a sleeping machine or a blocked writer can
+# leave it stale for a while.
+RUN_STATE_ABANDONED_S = 3600.0
+
+
+def run_is_dead(state: dict[str, Any], written: float) -> bool:
+    """True on evidence that the Ringer process of an unfinished run is gone.
+
+    written is the state file's modification time. A false "died" on a working
+    run is worse than a late one, so every doubt counts as alive."""
+    pid = state.get("pid")
+    if state.get("finished") or not isinstance(pid, int) or not 0 < pid < 2**32:
+        return False
+    if not pid_is_alive(pid):
+        return True
+    start, boot = coerce_start_time(state.get("pid_start")), state.get("pid_boot")
+    if start is None:  # written by an older Ringer: ask the active-run entry
+        entry = read_active_runs_file().get(str(state.get("run_id")))
+        if isinstance(entry, dict) and entry.get("pid") == pid:
+            start, boot = coerce_start_time(entry.get("pid_start")), entry.get("pid_boot")
+    if start is not None:
+        return not pid_is_alive(pid, start, boot)
+    return written > 0 and time.time() - written > RUN_STATE_ABANDONED_S
 
 
 def read_active_runs_file() -> dict[str, Any]:
@@ -5829,23 +5887,48 @@ def run_state_path_for_id(state_dir: Path, run_id: str) -> Path | None:
     return candidate
 
 
-def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | None:
-    state_path = run_state_path_for_id(state_dir, run_id)
-    if state_path is None:
-        return None
-    state = read_json_object(state_path, {})
+def state_task(state: dict[str, Any], task_key: str) -> dict[str, Any] | None:
     tasks = state.get("tasks")
     if not isinstance(tasks, list):
         return None
     for task in tasks:
-        if not isinstance(task, dict) or task.get("key") != task_key:
-            continue
-        log_path = task.get("log_path")
-        if isinstance(log_path, str) and log_path:
-            return Path(log_path).expanduser()
-        taskdir = task.get("taskdir")
-        if isinstance(taskdir, str) and taskdir:
-            return Path(taskdir).expanduser() / "worker.log"
+        if isinstance(task, dict) and task.get("key") == task_key:
+            return task
+    return None
+
+
+def hud_task_record(state_dir: Path, run_id: str, task_key: str) -> dict[str, Any] | None:
+    """The recorded state of one task of one run."""
+    state_path = run_state_path_for_id(state_dir, run_id)
+    if state_path is None:
+        return None
+    return state_task(read_json_object(state_path, {}), task_key)
+
+
+def run_time_window(state_path: Path, state: dict[str, Any]) -> tuple[float | None, float | None]:
+    """When a run started and ended, in epoch seconds; no end while it is alive.
+
+    No end time is recorded, so it is the state file's last write: the final
+    one of a finished run, or the last sign of life of one that died."""
+    try:
+        started = datetime.fromisoformat(str(state.get("started_at"))).timestamp()
+        written = state_path.stat().st_mtime
+    except (ValueError, OverflowError, OSError):
+        return None, None
+    ended = state.get("finished") or run_is_dead(state, written)
+    return started, written if ended else None
+
+
+def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | None:
+    task = hud_task_record(state_dir, run_id, task_key)
+    if task is None:
+        return None
+    log_path = task.get("log_path")
+    if isinstance(log_path, str) and log_path:
+        return Path(log_path).expanduser()
+    taskdir = task.get("taskdir")
+    if isinstance(taskdir, str) and taskdir:
+        return Path(taskdir).expanduser() / "worker.log"
     return None
 
 
@@ -5866,6 +5949,10 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
         body,
         content_type=artifact_content_type(artifact_path),
         no_store=True,
+        # Workers write these files. The sandbox gives a page its own origin, so
+        # its scripts still run but cannot act as the dashboard; nosniff keeps a
+        # file from being read as a type it was not served as.
+        headers={"Content-Security-Policy": "sandbox allow-scripts allow-downloads", "X-Content-Type-Options": "nosniff"},
     )
     return True
 
@@ -5934,12 +6021,15 @@ class PersistentHudServer:
         self.model_notes_path: Path | None = None
         self.update_status: dict[str, Any] | None = None
         self.last_viewer_ping: float | None = None
+        # Claude Code's transcripts, where the activity trail comes from.
+        self.activity_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
 
     def start(self) -> int:
         state_dir = self.state_dir
         artifact_root = artifacts_dir(state_dir)
         preferred_port = self.preferred_port
         server_ref = self
+        activity = ActivityStore(self.activity_root)
 
         class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
@@ -5987,6 +6077,8 @@ class PersistentHudServer:
                             "runs": scan_hud_run_states(state_dir),
                             "active": read_active_runs_file(),
                             "update": server_ref.update_status,
+                            # The page shows a feature only if the server names it here.
+                            "features": ["activity"],
                         },
                     )
                     return
@@ -6070,6 +6162,33 @@ class PersistentHudServer:
                 if path.startswith("/artifacts/"):
                     if not serve_artifact_path(self, artifact_root, path):
                         send_error_safe(self, HTTPStatus.NOT_FOUND)
+                    return
+                if path.startswith("/api/activity/"):
+                    run_id_raw, _, task_key_raw = path[len("/api/activity/") :].partition("/")
+                    state_path = run_state_path_for_id(state_dir, urllib.parse.unquote(run_id_raw))
+                    state = read_json_object(state_path, {}) if state_path else {}
+                    task = state_task(state, urllib.parse.unquote(task_key_raw))
+                    if task is None:
+                        send_error_safe(self, HTTPStatus.NOT_FOUND)
+                        return
+                    # The folder and time window come from the run's recorded state, never from the request.
+                    taskdir = task.get("taskdir")
+                    taskdir = str(Path(taskdir).expanduser()) if isinstance(taskdir, str) and taskdir else ""
+                    params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    agent = (params.get("agent") or [""])[0]
+                    step_id = (params.get("detail") or [""])[0]
+                    started, ended = run_time_window(state_path, state)
+                    if not step_id:
+                        since = (params.get("since") or [""])[0]
+                        send_json_response(
+                            self, activity.steps(taskdir, since=since, agent=agent, started=started, ended=ended)
+                        )
+                        return
+                    detail = activity.detail(taskdir, step_id, agent=agent, started=started, ended=ended)
+                    if detail is None:
+                        send_error_safe(self, HTTPStatus.NOT_FOUND)
+                    else:
+                        send_json_response(self, detail)
                     return
                 if path.startswith("/logs/"):
                     relative = path[len("/logs/") :]
@@ -9688,6 +9807,7 @@ class RingerRunner:
                 retrying = attempt > 1
                 with self.lock:
                     runtime.attempts = attempt
+                    runtime.attempt_started_at = datetime.now(timezone.utc)
                     runtime.status = "retrying" if retrying else "running"
                 attempt_started = time.monotonic()
                 worker = await self._run_worker(runtime, current_spec, attempt)

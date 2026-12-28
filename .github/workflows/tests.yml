@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile
-        run: python -m py_compile ringer.py
+        run: python -m py_compile ringer.py ringer_activity.py
       - name: Attempt test suite
         env:
           RINGER_NO_SELF_UPDATE: "1"

@@ -50,6 +50,23 @@ class RingsideFrontendTests(unittest.TestCase):
                 self.assertEqual("tauri://localhost",response.headers.get("Access-Control-Allow-Origin"))
             self.assertEqual(["open",str(directory.resolve())],popen.call_args.args[0])
 
+    def test_worker_pages_are_sandboxed_on_both_servers(self) -> None:
+        artifacts = self.root / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        (artifacts / "x.html").write_text("<script></script>", encoding="utf-8")
+        (artifacts / "x.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+        dashboard = ringer.Dashboard(self.root / "runs" / "r.json", preferred_port=0, open_viewer=False)
+        run_base = f"http://127.0.0.1:{dashboard.start()}"
+        self.addCleanup(dashboard.stop)
+        for base, own_pages in [(self.base, ["/", "/ringside.js"]), (run_base, ["/"])]:
+            for name in ["x.html", "x.svg"]:
+                with self.subTest(base=base, name=name), urlopen(f"{base}/artifacts/{name}", timeout=5) as response:
+                    self.assertEqual("sandbox allow-scripts allow-downloads", response.headers.get("Content-Security-Policy"))
+                    self.assertEqual("nosniff", response.headers.get("X-Content-Type-Options"))
+            for path in own_pages:
+                with self.subTest(base=base, path=path), urlopen(base + path, timeout=5) as response:
+                    self.assertIsNone(response.headers.get("Content-Security-Policy"))
+
     @unittest.skipUnless(shutil.which("node"), "Node is optional; run the browser recipe in TESTING.md")
     def test_frontend_behavior_without_dependencies(self) -> None:
         result = subprocess.run(["node",str(ROOT / "tests" / "ringside_frontend_test.js")],capture_output=True,text=True,timeout=15)

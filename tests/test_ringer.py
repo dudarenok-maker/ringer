@@ -1032,6 +1032,40 @@ class RingerCliTests(unittest.TestCase):
                     os.kill(leftover, signal.SIGTERM)
         self.assertFalse(alive, f"child {child} survived the worker's cancellation")
 
+    def test_each_attempt_records_when_it_began(self) -> None:
+        manifest_path = self.write_manifest(
+            "attempt-times",
+            self.manifest(
+                "attempt-times",
+                {"key": "twice", "engine": "write_done", "spec": "go", "max_attempts": 2, "check": "exit 1"},
+            ),
+        )
+        runner = ringer.RingerRunner(
+            ringer.Manifest.from_path(manifest_path),
+            ringer.AppConfig.load(self.config_path),
+            "test-runner",
+            dashboard_enabled=False,
+        )
+        seen: list[dict] = []
+
+        async def worker(runtime: object, spec: str, attempt: int) -> object:
+            seen.append(runner.state_writer.snapshot()["tasks"][0])
+            await asyncio.sleep(0.05)
+            return ringer.WorkerResult(0, False, None)
+
+        async def scenario() -> None:
+            with unittest.mock.patch.object(runner, "_run_worker", worker):
+                await runner._run_task(runner.runtimes[0])
+
+        before = ringer.datetime.now(ringer.timezone.utc)
+        try:
+            asyncio.run(scenario())
+        finally:
+            runner.logger.close()
+        self.assertEqual(["running", "retrying"], [task["status"] for task in seen])
+        first, second = (ringer.datetime.fromisoformat(task["attempt_started_at"]) for task in seen)
+        self.assertTrue(before <= first < second <= ringer.datetime.now(ringer.timezone.utc), (first, second))
+
     def test_worker_job_is_attached_before_the_state_lock_is_taken(self) -> None:
         # StateWriter holds runner.lock while reading logs; waiting for it between the
         # spawn and the attach lets the worker's first children escape the job.

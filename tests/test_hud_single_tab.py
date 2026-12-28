@@ -73,22 +73,36 @@ class HudSingleTabTests(unittest.TestCase):
             original_alive = ringer.hud_is_alive
             original_open = ringer.open_in_browser
             original_popen = ringer.subprocess.Popen
+            original_viewer = ringer.hud_has_recent_viewer
+            original_lookup = ringer.hud_viewer_seconds_since_ping
+            lookups: list[int] = []
             try:
                 ringer.hud_is_alive = lambda _port: next(alive_results)
                 ringer.open_in_browser = opened.append
+                ringer.hud_has_recent_viewer = lambda _port: False
 
                 def fake_popen(*args: object, **_kwargs: object) -> object:
                     spawned.append(args)
                     return object()
 
                 ringer.subprocess.Popen = fake_popen
+
+                def fail_lookup(port: int) -> float:
+                    # The real one asks whatever is listening on the live port.
+                    lookups.append(port)
+                    raise AssertionError("should not query the live dashboard")
+
+                ringer.hud_viewer_seconds_since_ping = fail_lookup
                 ensure_hud_running(config(Path(temp)), open_browser=True)
             finally:
                 ringer.hud_is_alive = original_alive
                 ringer.open_in_browser = original_open
                 ringer.subprocess.Popen = original_popen
+                ringer.hud_has_recent_viewer = original_viewer
+                ringer.hud_viewer_seconds_since_ping = original_lookup
             self.assertEqual(1, len(spawned))
             self.assertEqual(["http://127.0.0.1:8700"], opened)
+            self.assertEqual([], lookups)
 
 
 if __name__ == "__main__":

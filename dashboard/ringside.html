@@ -222,10 +222,15 @@
             </div>
             <div id="log-check"></div>
             <h2>Worker output</h2>
+            <p id="activity-note" class="meta" role="status" hidden></p>
+            <div id="activity" class="activity panel" hidden></div>
             <p id="log-error" class="error" role="status" hidden></p>
-            <pre id="worker-log" class="log panel" tabindex="0">
+            <details id="raw-log">
+              <summary>Raw log</summary>
+              <pre id="worker-log" class="log panel" tabindex="0">
 Loading log…</pre
-            >
+              >
+            </details>
           </section>
         </main>
         <footer class="workspace-footer">
@@ -257,8 +262,8 @@ Loading log…</pre
           refresh local results</label
         >
         <p class="meta">
-          Runs refresh every second, outputs every two seconds, and models every
-          fifteen seconds while visible.
+          Runs refresh every second, outputs every two seconds, activity every
+          three, and models every fifteen seconds while visible.
         </p>
         <p class="meta">
           Open Engine lanes refresh every fifteen seconds and its health every
