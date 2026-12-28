@@ -2356,6 +2356,12 @@ class ProcessTree:
         return count
 
 
+# Held over scan, render and write: one index scan at a time in a process, and an
+# older one never lands over a newer.
+_INDEX_LOCK = threading.Lock()
+INDEX_REFRESH_S = 5.0
+
+
 class StateWriter:
     def __init__(
         self,
@@ -2390,6 +2396,8 @@ class StateWriter:
         self.summary: dict[str, int] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._index_thread: threading.Thread | None = None
+        self._index_due = 0.0  # time.monotonic() of the next background index refresh
         self.artifact = artifact or ArtifactConfig(
             enabled=False,
             out_template=str(state_dir / "artifacts" / "{run_id}.html"),
@@ -2425,12 +2433,15 @@ class StateWriter:
         self.summary = self.build_summary()
         state = self.flush()
         self._write_final_report_safe(state)
+        self._write_final_index()
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
         self.flush()
+        if not self.finished:  # finish() already wrote it
+            self._write_final_index()
 
     def flush(self) -> dict[str, Any]:
         state = self.snapshot()
@@ -2443,7 +2454,7 @@ class StateWriter:
         atomic_write_json(self.path, state)
         if self.artifact.enabled:
             self._write_status_artifact_safe(state)
-            self._write_index_safe()
+            self._refresh_index_in_background()
             self._write_library_live_safe(state)
         return state
 
@@ -2668,6 +2679,29 @@ class StateWriter:
             atomic_write_text(self.artifact.index_out, html)
         except Exception as exc:
             print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
+
+    def _refresh_index_in_background(self) -> None:
+        # The index reads every run under state_dir, so nothing that writes this
+        # run's own state waits for it.
+        if self.finished or self._stop.is_set() or time.monotonic() < self._index_due:
+            return
+        if self._index_thread and self._index_thread.is_alive():
+            return
+        self._index_thread = threading.Thread(target=self._index_once, name="ringer-run-index", daemon=True)
+        self._index_thread.start()
+
+    def _index_once(self) -> None:
+        with _INDEX_LOCK:
+            # Once the run is ending, finish() or stop() writes the index itself;
+            # a write begun here could be cut off by the process exiting.
+            if not (self.finished or self._stop.is_set()):
+                self._write_index_safe()
+        self._index_due = time.monotonic() + INDEX_REFRESH_S
+
+    def _write_final_index(self) -> None:
+        if self.artifact.enabled:
+            with _INDEX_LOCK:
+                self._write_index_safe()
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
@@ -3705,6 +3739,16 @@ def reconcile_artifact_library_dead_runs(state_dir: Path) -> None:
             write_artifact_library(state_dir, library)
 
 
+# What the index needs from each run file already read, so that an unchanged one is
+# not read again: {runs_dir: {path: (file signature, fields)}}. In memory only.
+_RUN_INDEX_CACHE: dict[Path, dict[Path, tuple[tuple[int, int, int], dict[str, Any]]]] = {}
+_RUN_INDEX_FIELDS = (
+    "run_id", "run_name", "identity", "state", "finished", "pass", "fail", "elapsed_s",
+    "started_at", "artifact_path", "report_path", "report_ready",
+    "pid", "pid_start", "pid_boot",  # for mark_if_dead, asked again on every scan
+)
+
+
 def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
     """Best-effort scan of every run state file, for the multi-run index artifact."""
     runs_dir = state_dir / "runs"
@@ -3713,15 +3757,25 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
         paths = list(runs_dir.glob("*.json"))
     except OSError:
         return entries
+    cached = _RUN_INDEX_CACHE.get(runs_dir, {})
+    current: dict[Path, tuple[tuple[int, int, int], dict[str, Any]]] = {}
     for path in paths:
         try:
             seen = path.stat()  # before the read, for mark_if_dead
-            data = json.loads(path.read_text(encoding="utf-8"))
+            # The inode too: a coarse clock can leave a rewrite its size and time.
+            signature = (seen.st_mtime_ns, seen.st_size, seen.st_ino)
+            hit = cached.get(path)
+            if hit and hit[0] == signature:
+                fields = hit[1]
+            else:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                fields = {key: data[key] for key in _RUN_INDEX_FIELDS if key in data}
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
-        if not isinstance(data, dict):
-            continue
-        data = mark_if_dead(path, data, seen)
+        current[path] = (signature, fields)
+        data = mark_if_dead(path, dict(fields), seen)  # a copy: "died" is not cached
         entries.append(
             {
                 "run_id": data.get("run_id", path.stem),
@@ -3738,6 +3792,7 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
                 "mtime": seen.st_mtime,
             }
         )
+    _RUN_INDEX_CACHE[runs_dir] = current  # deleted files drop out
     entries.sort(key=lambda item: item["mtime"], reverse=True)
     return entries
 
@@ -6048,20 +6103,26 @@ def read_open_engine_lane_status() -> dict[str, Any]:
 
 def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, Any]]:
     runs_dir = state_dir / "runs"
-    try:
-        paths = [path for path in runs_dir.glob("*.json") if path.is_file()]
-    except OSError:
-        return []
 
-    def path_mtime(path: Path) -> float:
+    def entry_mtime(entry: os.DirEntry[str]) -> float:
         try:
-            return path.stat().st_mtime
+            return entry.stat().st_mtime
         except OSError:
             return 0.0
 
-    paths.sort(key=path_mtime, reverse=True)
+    # The directory listing's own stat (free on Windows) picks the newest files.
+    try:
+        with os.scandir(runs_dir) as found:
+            listed = [
+                (entry_mtime(entry), runs_dir / entry.name)
+                for entry in found
+                if os.path.normcase(entry.name).endswith(".json") and entry.is_file()
+            ]
+    except OSError:
+        return []
+    listed.sort(key=lambda item: item[0], reverse=True)
     runs: list[dict[str, Any]] = []
-    for path in paths[:limit]:
+    for _mtime, path in listed[:limit]:
         try:
             seen = path.stat()  # before the read, for mark_if_dead
         except OSError:
