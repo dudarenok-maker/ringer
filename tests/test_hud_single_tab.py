@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
 from ringer import AppConfig, ArtifactConfig, EvalConfig, ensure_hud_running  # noqa: E402
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 
 
 def config(root: Path) -> AppConfig:

@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 from tests.test_hud_single_tab import config as hud_config  # noqa: E402
 
 

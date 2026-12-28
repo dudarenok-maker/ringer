@@ -82,6 +82,59 @@ Compare the release binary to the bundle executable. The shared frontend's nativ
 transport/compact behavior has Node coverage; the native app was built, not
 interactively launched (the browser is Ringer's primary operator interface).
 
+## Ringside queue and lane controls
+
+Status: pause, resume, lane limits, the total, queue pause, keyboard and focus
+were run in a browser at 1440, 700 and 400 px; the Node checks cover the logic
+
+Purpose: click every pause, resume and limit control against a real
+`oe-api.ps1` without touching the real queue.
+
+Safe actions: a scratch `USERPROFILE`, so Open Engine and Ringer keep every
+file under it, and a scratch port. Never use 8700. No scheduler runs, so nothing
+is launched. In PowerShell, from the Ringer checkout, with `$oe` set to an Open
+Engine checkout that has `bin\oe-api.ps1`:
+
+```powershell
+$scratch = Join-Path $env:TEMP "ringside-controls"
+New-Item -ItemType Directory -Force "$scratch\.open-engine" | Out-Null
+# Stands in for a scheduler that has read the limits; without it there are no
+# lane controls.
+'{"v":1,"pid":1,"tick_started_utc":"2026-01-01T00:00:00Z","total":6,"lanes":{},"paused":[]}' |
+  Set-Content "$scratch\.open-engine\controls-applied.json"
+$env:USERPROFILE = $scratch
+$env:RINGER_OPEN_ENGINE_HOME = $oe
+$env:RINGER_NO_SELF_UPDATE = "1"
+python .\ringer.py hud --port 8767 --no-open
+```
+
+Verification steps, at 1440 px, then 700 px and 400 px wide, on
+`http://127.0.0.1:8767`:
+
+1. Before any click there is no snapshot: the page says so and still lists every
+   lane with its buttons.
+2. **Pause queue**: press Cancel, then Escape (nothing changes), then pause with
+   a reason. The banner shows it. **Resume queue** asks first and shows it.
+3. Pause a lane with no reason and resume it: no question. Again with a reason
+   such as `<img src=x>`: it shows as text, and Resume asks first.
+4. Set the total and one lane's limit, then **Reset**. Each control is disabled
+   while it is saved; until the scheduler uses the number it says so. Local lanes have no
+   picker.
+5. Keyboard only: Tab reaches every control with a visible outline, Enter opens
+   and confirms the dialog, and focus returns to the same control afterwards.
+   Arrows and typing on a closed picker change nothing; open it with Enter,
+   Space or Alt+Down, choose with the arrows, confirm.
+6. Leave a picker open for ten seconds: it stays open.
+7. Overwrite `lane-pauses.json` with `x` and act once: the error shows with
+   **Reset paused lanes**, which lists the lanes before doing anything.
+8. Open a local file holding
+   `<iframe src="http://127.0.0.1:8767" style="width:100%;height:600px">`: the
+   framed page shows the lanes and `Open Ringside in its own tab to use the
+   controls`, with no button or picker in the lane panel.
+
+Cleanup: Ctrl-C the server, close that PowerShell window and delete the scratch
+folder.
+
 ## Ringside worker pages
 
 Status: tested (2026-12-28, Chrome 159); Firefox and Safari untested

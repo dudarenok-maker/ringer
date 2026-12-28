@@ -7,6 +7,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -5712,6 +5713,162 @@ def read_open_engine_doctor_health(
     return {"error": stderr.strip() or f"oe-doctor.ps1 -Json produced no parseable output (exit {proc.returncode})"}
 
 
+OPEN_ENGINE_WRITE_ACTIONS = frozenset(
+    {"queue.pause", "queue.resume", "lane.pause", "lane.resume", "controls.reset", "limits.set"}
+)
+OPEN_ENGINE_BODY_LIMIT = 4096
+OPEN_ENGINE_STATE_CACHE_S = 10.0
+OPEN_ENGINE_STATE_TRIES = 3
+OPEN_ENGINE_BODY_TIMEOUT_S = 5.0  # for a whole body, not for each read
+
+
+def open_engine_error(code: str, message: str) -> dict[str, Any]:
+    return {"v": 1, "ok": False, "error": {"code": code, "message": message}}
+
+
+def open_engine_api_script() -> Path:
+    return OPEN_ENGINE_HOME / "bin" / "oe-api.ps1"
+
+
+def run_open_engine_action(
+    action: str,
+    args: dict[str, Any],
+    *,
+    timeout: float = 20.0,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Ask Open Engine's oe-api.ps1 to do one thing; always answers in its shape.
+
+    The request goes on stdin, so nothing a browser sent reaches a command line."""
+    request = json.dumps({"v": 1, "action": action, "by": "ringside", "args": args})
+    argv = [
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", str(open_engine_api_script()),
+    ]
+    try:
+        # stdout goes to a file, not a pipe: after a timeout subprocess.run waits
+        # for a pipe to close, which a process the script started can hold open.
+        # stdin too: on Windows a pipe is written before the time limit is looked
+        # at, so a script that never reads would be waited on for ever.
+        with tempfile.TemporaryFile() as sent, tempfile.TemporaryFile() as out:
+            sent.write(request.encode("ascii"))
+            sent.seek(0)
+            proc = runner(
+                argv,
+                stdin=sent,
+                stdout=out,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                env=open_engine_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out.seek(0)
+            stdout = out.read()
+    except subprocess.TimeoutExpired:
+        return open_engine_error(
+            "unknown_result",
+            f"Open Engine did not answer within {timeout:.0f}s, so the result is unknown.",
+        )
+    except Exception as exc:
+        # The exception's own text can carry local paths.
+        return open_engine_error("internal", f"could not run oe-api.ps1 ({exc.__class__.__name__})")
+    try:
+        answer = json.loads(stdout.decode("utf-8-sig", errors="replace"))
+    except (ValueError, RecursionError):
+        answer = None
+    if isinstance(answer, dict) and isinstance(answer.get("ok"), bool):
+        error = answer.get("error")
+        if not answer["ok"] and isinstance(error, dict) and error.get("code") == "internal":
+            # Unlike the other codes' messages, this one is not written for the
+            # user and can show local paths.
+            with contextlib.suppress(Exception):  # a closed terminal must not lose the answer
+                print(f"oe-api.ps1 {action} failed: {error.get('message')}", file=sys.stderr)
+            return open_engine_error("internal", "Open Engine hit an internal error; Ringer's log has the details.")
+        return answer
+    return open_engine_error("internal", f"oe-api.ps1 gave no readable answer (exit {proc.returncode})")
+
+
+class OpenEngineControls:
+    """One server's way to oe-api.ps1: one action at a time, and a briefly kept state."""
+
+    def __init__(self) -> None:
+        self.runner: Any = subprocess.run
+        self._action_lock = threading.Lock()
+        # Its own lock: any web page can send the state GET, and that must not
+        # make a button press answer "busy".
+        self._state_lock = threading.Lock()
+        # Moves when an action starts and again when it ends; a state read that
+        # saw another number is out of date.
+        self._generation = 0
+        # Generation, monotonic start and end of the read, answer.
+        self._cached: tuple[int, float, float, dict[str, Any]] | None = None
+
+    def act(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        """The action's answer, or None while another one is running."""
+        if not self._action_lock.acquire(blocking=False):
+            return None
+        try:
+            self._generation += 1
+            return run_open_engine_action(action, args, runner=self.runner)
+        finally:
+            self._generation += 1
+            self._action_lock.release()
+
+    def state(self, *, fresh: bool = False) -> dict[str, Any]:
+        """Open Engine's state; age_s is how long ago the read of it started.
+
+        A fresh answer comes from a read that started after this call."""
+        asked = time.monotonic()
+        with self._state_lock:
+            if self._cached is not None:
+                cached_generation, started, ended, answer = self._cached
+                usable = started > asked if fresh else time.monotonic() - ended < OPEN_ENGINE_STATE_CACHE_S
+                if usable and cached_generation == self._generation:
+                    return {**answer, "age_s": time.monotonic() - started}
+            # An action that starts or ends during a read makes it old: read again.
+            for _ in range(OPEN_ENGINE_STATE_TRIES):
+                generation = self._generation
+                started = time.monotonic()
+                answer = run_open_engine_action("state", {}, runner=self.runner)
+                if generation == self._generation:
+                    ended = time.monotonic()
+                    self._cached = (generation, started, ended, answer)
+                    return {**answer, "age_s": ended - started}
+            return open_engine_error("busy", "Open Engine kept changing while its state was read; try again.")
+
+
+def read_open_engine_tick(lock_path: Path, *, probe: Any = None) -> dict[str, Any]:
+    """Whether the Open Engine tick that wrote tick.lock is still running."""
+    idle = {"running": False, "pid": None, "started": None}
+    try:
+        lines = lock_path.read_bytes().decode("utf-8-sig").split()
+        # The pid, then the process's start as a Windows FILETIME.
+        if len(lines) != 2 or not all(re.fullmatch(r"[0-9]{1,20}", line) for line in lines):
+            return idle
+        pid, filetime = int(lines[0]), int(lines[1])
+        if not 0 < pid < 2**32:
+            return idle
+        started = datetime.fromtimestamp(filetime / 1e7 - 11644473600, timezone.utc)
+    except (OSError, ValueError, OverflowError):
+        return idle
+    # On Windows pid_is_alive compares seconds since 1601, as the lock counts them.
+    if not (probe or pid_is_alive)(pid, filetime / 1e7):
+        return idle
+    return {"running": True, "pid": pid, "started": started.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def read_open_engine_applied_controls() -> dict[str, Any] | None:
+    """What the running scheduler says it is using; None when it has not said."""
+    return read_json_object(OPEN_ENGINE_LANE_STATUS_PATH.with_name("controls-applied.json"), {}) or None
+
+
+def open_engine_features() -> list[str]:
+    if not open_engine_api_script().is_file():
+        return []
+    applied = OPEN_ENGINE_LANE_STATUS_PATH.with_name("controls-applied.json")
+    return ["oe_queue", "oe_lanes"] if applied.is_file() else ["oe_queue"]
+
+
 def read_ringside_html() -> str:
     try:
         html = RINGSIDE_HTML_PATH.read_text(encoding="utf-8")
@@ -5768,15 +5925,103 @@ def send_error_safe(handler: BaseHTTPRequestHandler, code: HTTPStatus) -> None:
         pass
 
 
-def send_json_response(handler: BaseHTTPRequestHandler, data: dict[str, Any]) -> None:
+def request_path(handler: BaseHTTPRequestHandler) -> str | None:
+    """The request's path, or None for a target that cannot be parsed, like http://[."""
+    try:
+        return urllib.parse.urlparse(handler.path).path
+    except ValueError:
+        return None
+
+
+def send_json_response(
+    handler: BaseHTTPRequestHandler, data: dict[str, Any], status: HTTPStatus = HTTPStatus.OK
+) -> None:
     body = json.dumps(data, sort_keys=True).encode("utf-8")
     send_response_body(
         handler,
-        HTTPStatus.OK,
+        status,
         body,
         content_type="application/json; charset=utf-8",
         no_store=True,
     )
+
+
+def read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+    """The declared body, or what came of it in time; nothing if it is huge or undeclared.
+
+    Read it before refusing anything: closing on unread bytes can reset the
+    connection and lose the answer. A sender that stalls or drips is given up on."""
+    lengths = handler.headers.get_all("Content-Length", [])
+    if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,7}", lengths[0]):
+        return b""
+    length = int(lengths[0])
+    if length > 16 * OPEN_ENGINE_BODY_LIMIT:
+        return b""
+    body = b""
+    deadline = time.monotonic() + OPEN_ENGINE_BODY_TIMEOUT_S
+    try:
+        while len(body) < length and (left := deadline - time.monotonic()) > 0:
+            handler.connection.settimeout(left)
+            chunk = handler.rfile.read1(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+    except OSError:
+        pass
+    handler.connection.settimeout(OPEN_ENGINE_BODY_TIMEOUT_S)  # for writing the answer
+    return body
+
+
+def finite_json_number(text: str) -> float:
+    """For json.loads: NaN, Infinity and numbers too big for a float are not JSON."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"not a JSON number: {text[:20]}")
+    return number
+
+
+def handle_open_engine_post(handler: BaseHTTPRequestHandler, controls: OpenEngineControls) -> None:
+    """POST /api/oe/action. It changes things, so every check comes before the run."""
+
+    def refuse(status: HTTPStatus, code: str, message: str) -> None:
+        send_json_response(handler, open_engine_error(code, message), status)
+
+    lengths = handler.headers.get_all("Content-Length", [])
+    declared = lengths[0] if len(lengths) == 1 and re.fullmatch(r"[0-9]{1,7}", lengths[0]) else None
+    body = read_request_body(handler)
+    # Only the dashboard's own page: the Host is already known to be loopback,
+    # and a sandboxed worker page sends "null", another local server its port.
+    if handler.headers.get_all("Origin", []) != [f"http://{handler.headers['Host']}"]:
+        refuse(HTTPStatus.FORBIDDEN, "forbidden", "only the Ringside page can do this")
+        return
+    if handler.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+        refuse(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "bad_request", "Content-Type must be application/json")
+        return
+    if not lengths:
+        refuse(HTTPStatus.LENGTH_REQUIRED, "bad_request", "Content-Length is required")
+        return
+    if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+        refuse(HTTPStatus.BAD_REQUEST, "bad_request", "Content-Length is not a number")
+        return
+    if declared is None or int(declared) > OPEN_ENGINE_BODY_LIMIT:
+        refuse(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "bad_request", "the request is too large")
+        return
+    try:
+        request = json.loads(
+            body.decode("utf-8"), parse_constant=finite_json_number, parse_float=finite_json_number
+        ) if len(body) == int(declared) else None
+    except (ValueError, RecursionError):
+        request = None
+    action = request.get("action") if isinstance(request, dict) else None
+    args = request.get("args", {}) if isinstance(request, dict) else None
+    if not isinstance(action, str) or action not in OPEN_ENGINE_WRITE_ACTIONS or not isinstance(args, dict):
+        refuse(HTTPStatus.BAD_REQUEST, "bad_request", "expected a known action and an args object")
+        return
+    answer = controls.act(action, args)
+    if answer is None:
+        refuse(HTTPStatus.CONFLICT, "busy", "another action is still running")
+        return
+    send_json_response(handler, answer)
 
 
 def read_json_object(path: Path, default: dict[str, Any]) -> dict[str, Any]:
@@ -6000,6 +6245,9 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     # LISTENING, so every missed liveness probe stacked another HUD on :8700.
     # Windows gets an exclusive bind instead.
     allow_reuse_address = sys.platform != "win32"
+    # The default of 5 fills up when any web page sends a burst of requests, and
+    # the operator's button press is then refused.
+    request_queue_size = 128
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
@@ -6058,6 +6306,7 @@ class PersistentHudServer:
         self.model_notes_path: Path | None = None
         self.update_status: dict[str, Any] | None = None
         self.last_viewer_ping: float | None = None
+        self.open_engine = OpenEngineControls()
         # Claude Code's transcripts, where the activity trail comes from.
         self.activity_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
 
@@ -6070,7 +6319,10 @@ class PersistentHudServer:
 
         class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = request_path(self)
+                if path is None:
+                    send_error_safe(self, HTTPStatus.BAD_REQUEST)
+                    return
                 if path == "/api/viewer-ping":
                     server_ref.last_viewer_ping = time.monotonic()
                     send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
@@ -6115,12 +6367,24 @@ class PersistentHudServer:
                             "active": read_active_runs_file(),
                             "update": server_ref.update_status,
                             # The page shows a feature only if the server names it here.
-                            "features": ["activity"],
+                            "features": ["activity", *open_engine_features()],
                         },
                     )
                     return
                 if path == "/api/lanes":
-                    send_json_response(self, read_open_engine_lane_status())
+                    # Read on each poll: the snapshot itself can lag by minutes.
+                    send_json_response(self, {
+                        **read_open_engine_lane_status(),
+                        "controls_applied": read_open_engine_applied_controls(),
+                        "tick": read_open_engine_tick(OPEN_ENGINE_LANE_STATUS_PATH.with_name("tick.lock")),
+                    })
+                    return
+                if path == "/api/oe/state":
+                    # The page asks this way before it lifts a pause. A header that
+                    # needs a preflight, which is never granted: no other page's
+                    # GETs can start a process each.
+                    fresh = self.headers.get("X-Ringside-Fresh") == "1"
+                    send_json_response(self, server_ref.open_engine.state(fresh=fresh))
                     return
                 if path == "/api/models":
                     try:
@@ -6250,6 +6514,17 @@ class PersistentHudServer:
                     return
                 send_error_safe(self, HTTPStatus.NOT_FOUND)
 
+            def do_POST(self) -> None:  # noqa: N802
+                path = request_path(self)
+                if path is None:
+                    read_request_body(self)
+                    send_error_safe(self, HTTPStatus.BAD_REQUEST)
+                    return
+                if path != "/api/oe/action":
+                    send_error_safe(self, HTTPStatus.NOT_FOUND)
+                    return
+                handle_open_engine_post(self, server_ref.open_engine)
+
             def log_message(self, _format: str, *_args: Any) -> None:
                 return
 
@@ -6305,7 +6580,10 @@ class Dashboard:
 
         class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = request_path(self)
+                if path is None:
+                    send_error_safe(self, HTTPStatus.BAD_REQUEST)
+                    return
                 if path == "/":
                     body = read_dashboard_html().encode("utf-8")
                     send_response_body(

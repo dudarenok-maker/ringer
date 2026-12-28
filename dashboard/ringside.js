@@ -126,9 +126,17 @@
     if (!ticket) return "";
     const text = esc(ticketText(ticket));
     return ticket.repo && ticket.issue
-      ? `<a data-focus="ticket:${ticket.issue}" href="https://github.com/${esc(ticket.repo)}/issues/${ticket.issue}" target="_blank" rel="noopener">${text}</a>`
+      ? ticketAnchor(
+          ticket.repo,
+          ticket.issue,
+          text,
+          `ticket:${ticket.issue}`,
+        )
       : text;
   }
+  // The text is HTML already.
+  const ticketAnchor = (repo, issue, text, focus) =>
+    `<a data-focus="${focus}" href="https://github.com/${esc(repo)}/issues/${issue}" target="_blank" rel="noopener">${text}</a>`;
   // A wrapped ticket link, or nothing at all for other tasks.
   const ticketLine = (task, tag) => {
     const link = ticketLink(task);
@@ -726,15 +734,46 @@
         .join(""),
     );
   }
-  // Open Engine lanes: one chip per lane plus a banner while the whole queue is
-  // paused. Shown above every view, and polled even when auto-refresh is off.
+  // Open Engine lanes, shown above every view and polled even when auto-refresh
+  // is off. With controls on offer it is one row per lane with its limit and
+  // Pause or Resume; otherwise one chip per lane. Controls only ever show what
+  // the server has confirmed.
   function installLanesPanel() {
-    const LANES_REFRESH_MS = 15000;
+    const LANES_REFRESH_MS = 5000;
     // The producer refreshes roughly every 5 minutes even mid-run, so a snapshot
     // older than ~3x that means the writer stopped. Say so; never show it as live.
     const STALE_AFTER_MS = 15 * 60 * 1000;
     // A forgotten pause is what the banner exists to surface.
     const QUEUE_PAUSED_WARN_MINUTES = 1440;
+    // A running check this old that has not said what it uses is on older code.
+    const OLD_CODE_AFTER_MS = 3 * 60 * 1000;
+    // Longer than the server's own limit on an action.
+    const ACTION_TIMEOUT_MS = 30000;
+    const STATE_RETRY_MS = 60000;
+    const BUSY_RETRY_MS = 2000;
+    const WAITING = "applies at the next check";
+    const PARK_WORDS = {
+      credit: "out of credit",
+      overload: "overloaded",
+      auth: "signed out",
+      retired: "model retired",
+      fastfail: "failing to start",
+    };
+    const DONE_NOTE_MS = 60000;
+    const MONTHS = [
+      "Jan",
+      "Feb",
+      "Mar",
+      "Apr",
+      "May",
+      "Jun",
+      "Jul",
+      "Aug",
+      "Sep",
+      "Oct",
+      "Nov",
+      "Dec",
+    ];
     const KNOWN_STATES = new Set([
       "running",
       "stuck",
@@ -744,6 +783,30 @@
     ]);
     const panel = $("lanes-panel");
     if (!panel) return;
+    let snapshot = null; // the last /api/lanes answer
+    let confirmed = null; // Open Engine's own answer: {state, at}
+    let busy = false;
+    let note = null; // what the last action said: {key, text, error, at}
+    let drawn = null;
+    let sent = 0; // /api/lanes requests
+    let shown = 0; // the newest of them that still counts
+    let actions = 0;
+    let reading = false;
+    let readError = "";
+    let readFailedAt = 0;
+    let unsure = false; // an action's result is unknown and not yet re-read
+
+    const offered = (feature) => !bridge && state.features.includes(feature);
+    // A framing page could trick a click, so a framed page gets no control.
+    function framed() {
+      try {
+        return window.top !== window.self;
+      } catch (_) {
+        return true;
+      }
+    }
+    const queueControls = () => offered("oe_queue") && !framed();
+    const laneControls = () => queueControls() && offered("oe_lanes");
 
     function safeState(lane) {
       const state = String(lane?.state ?? "");
@@ -753,20 +816,6 @@
     // "Mon D, HH:MM" in the viewer's local time. The date is needed because a
     // lane can stay parked for days; a month name is unambiguous in any locale.
     function localStamp(d) {
-      const MONTHS = [
-        "Jan",
-        "Feb",
-        "Mar",
-        "Apr",
-        "May",
-        "Jun",
-        "Jul",
-        "Aug",
-        "Sep",
-        "Oct",
-        "Nov",
-        "Dec",
-      ];
       const hh = String(d.getHours()).padStart(2, "0");
       const mm = String(d.getMinutes()).padStart(2, "0");
       return `${MONTHS[d.getMonth()] ?? "?"} ${d.getDate()}, ${hh}:${mm}`;
@@ -829,8 +878,8 @@
         ? `stale - last updated ${Math.round(age / 60000)}m ago`
         : null;
     }
-    function queuePausedBanner(payload) {
-      const qp = payload?.queue_paused;
+    // hasButton: Resume queue is on screen, so the command is not named.
+    function queuePausedBanner(qp, hasButton = false) {
       if (!qp || typeof qp !== "object") return "";
       const pausedMs = Date.parse(
         typeof qp.paused_at === "string" ? qp.paused_at : "",
@@ -845,7 +894,7 @@
       const warn =
         qp.corrupt === true ||
         (Number.isFinite(age) && age >= QUEUE_PAUSED_WARN_MINUTES);
-      let text = "Queue paused · flag unreadable · oe resume clears it";
+      let text = `Queue paused · flag unreadable${hasButton ? "" : " · oe resume clears it"}`;
       if (qp.corrupt !== true) {
         const since = Number.isFinite(pausedMs)
           ? localStamp(new Date(pausedMs))
@@ -854,34 +903,737 @@
           typeof qp.reason === "string" && qp.reason.trim()
             ? qp.reason.trim()
             : "no reason given";
-        text = `Queue paused · since ${since} · ${reason} · oe resume to restart`;
+        text = `Queue paused · since ${since} · ${reason}${hasButton ? "" : " · oe resume to restart"}`;
       }
       return `<div class="queue-paused-banner${warn ? " queue-paused-warn" : ""}" role="status">${esc(text)}</div>`;
     }
-    function render(payload) {
-      const lanes = Array.isArray(payload?.lanes) ? payload.lanes : [];
-      const banner = queuePausedBanner(payload);
-      if (!lanes.length && !banner) {
-        panel.hidden = true;
-        panel.classList.remove("lanes-stale");
-        panel.innerHTML = "";
-        return;
+
+    // Empty once the scheduler uses what was asked for.
+    function appliedNote(asked, applied, tick, now) {
+      if (!applied) return WAITING;
+      const matches = applied.value === asked;
+      if (!tick?.running) return matches ? "" : WAITING;
+      const started = Date.parse(tick.started);
+      const sameTick =
+        applied.pid === tick.pid &&
+        Math.abs(Date.parse(applied.tick_started_utc) - started) <= 1000;
+      if (sameTick) {
+        if (matches) return "";
+        return typeof asked === "number" && typeof applied.value === "number"
+          ? `${asked} from the next check (now ${applied.value})`
+          : WAITING;
       }
-      const note = staleNote(payload);
-      panel.classList.toggle("lanes-stale", Boolean(note));
-      panel.innerHTML =
+      // Another process is running now: the file's values are not its values.
+      return now - started > OLD_CODE_AFTER_MS
+        ? "the running check is on older code"
+        : WAITING;
+    }
+
+    const objects = (list) =>
+      Array.isArray(list)
+        ? list.filter((item) => item && typeof item === "object")
+        : [];
+    // One picture from the snapshot and from Open Engine's last answer, which
+    // wins until a snapshot written after it arrives.
+    function model() {
+      const rows = objects(snapshot?.lanes);
+      const generated = Date.parse(snapshot?.generated_utc ?? "");
+      const overtaken =
+        rows.length &&
+        confirmed &&
+        generated >= Math.floor(confirmed.at / 1000) * 1000;
+      // A state read from before an unknown result does not override either.
+      const answer =
+        overtaken || (unsure && rows.length) ? null : confirmed?.state;
+      const known = new Map(
+        objects(confirmed?.state.lanes).map((l) => [l.lane, l]),
+      );
+      const names = rows.length
+        ? rows.map((row) => [row.engine, row])
+        : [...known.keys()].map((name) => [name, null]);
+      const lanes = names.map(([name, row]) => {
+        const info = known.get(name);
+        const now = answer && info;
+        const pause = now ? info.pause : row?.operator_pause;
+        let park = null;
+        if (now) park = info.park;
+        else if (row?.park_kind || (row?.state === "paused" && !pause))
+          park = {
+            kind: row.park_kind,
+            until: row.paused_until,
+            reason: row.park_reason,
+          };
+        // A lane you paused also reads as held by hand until you lift it: say
+        // that once, unless the hold has an end or a reason of its own.
+        if (
+          pause &&
+          park?.kind === "manual" &&
+          !endOf(park) &&
+          (!park.reason || park.reason === pause.reason)
+        )
+          park = null;
+        return {
+          name: typeof name === "string" ? name : "",
+          row,
+          info,
+          pause,
+          park,
+          max: now ? info.max : row?.max,
+        };
+      });
+      let queue = snapshot?.queue_paused;
+      if (queue === undefined && rows.length) queue = null;
+      if (answer?.queue)
+        queue = answer.queue.paused
+          ? {
+              paused_at: answer.queue.at,
+              reason: answer.queue.reason,
+              corrupt: answer.queue.corrupt,
+            }
+          : null;
+      const applied =
+        snapshot?.controls_applied !== undefined
+          ? snapshot.controls_applied
+          : confirmed?.state.applied;
+      return {
+        rows,
+        lanes,
+        queue,
+        applied,
+        tick: snapshot?.tick ?? confirmed?.state.tick,
+        total: answer ? answer.total?.max : snapshot?.total_max,
+        totalDefault: confirmed?.state.total?.default,
+        running: snapshot?.running_total,
+        autoCloud: answer
+          ? answer.auto_cloud_available
+          : snapshot?.auto_cloud_available,
+        errors: objects(answer ? answer.errors : snapshot?.controls_error),
+      };
+    }
+
+    const off = () => (busy ? " disabled" : "");
+    function control(oe, focus, text, attrs = "") {
+      return `<button type="button" data-focus="${esc(focus)}" data-oe="${oe}"${attrs}${off()}>${text}</button>`;
+    }
+    function picker(target, value, fallback, label) {
+      const choices = Array.from({ length: 10 }, (_, i) => i + 1);
+      if (!choices.includes(value)) choices.unshift(value);
+      const options = choices
+        .map(
+          (n) =>
+            `<option value="${num(n)}"${n === value ? " selected" : ""}>${num(n)}</option>`,
+        )
+        .join("");
+      const reset = Number.isFinite(fallback) ? `Reset to ${fallback}` : "Reset";
+      const held = busy || unsure ? " disabled" : "";
+      return `<select data-focus="oe:max:${esc(target)}" data-oe-max="${esc(target)}" aria-label="${esc(label)}"${held}>${options}<option value="reset">${reset}</option></select>`;
+    }
+    const noteLine = (text) =>
+      text ? `<p class="oe-note">${esc(text)}</p>` : "";
+    function actionNote(key) {
+      if (note?.key !== key || !note.text) return "";
+      if (!note.error && Date.now() - note.at > DONE_NOTE_MS) return "";
+      return note.error
+        ? `<p class="oe-note error" role="alert">${esc(note.text)}</p>`
+        : `<p class="oe-note done" role="status">${esc(note.text)}</p>`;
+    }
+    function ticketNumber(issue) {
+      // The snapshot names tickets by number only; a run's check names the repo.
+      const repo = state.runs
+        .flatMap((run) => run.tasks.map(ticketOf))
+        .find((t) => t?.repo && t.issue === String(issue))?.repo;
+      return repo
+        ? ticketAnchor(repo, issue, `#${issue}`, `lane-ticket:${issue}`)
+        : `#${issue}`;
+    }
+    // When a park ends; null for none. 2099 is how "until someone lifts it" is
+    // written.
+    function endOf(park) {
+      const until = new Date(park.until ?? NaN);
+      return Number.isFinite(until.getTime()) && until.getFullYear() < 2099
+        ? until
+        : null;
+    }
+    function heldText(park, via) {
+      const what = Object.hasOwn(PARK_WORDS, park.kind)
+        ? PARK_WORDS[park.kind]
+        : "unavailable";
+      const end = endOf(park);
+      return `${what}${end ? ` until ${localStamp(end)}` : ""}${via ? ` (shared with ${via})` : ""}${park.reason ? `: ${park.reason}` : ""}`;
+    }
+    const activity = (row) =>
+      row?.active ??
+      (row?.state === "running" || row?.state === "stuck" ? row.state : null);
+    // Open Engine can still list a lane it no longer has, with no limit.
+    const gone = (lane) =>
+      lane.max === null && !lane.pause && !activity(lane.row);
+    function laneRow(lane, m) {
+      const { name, row, pause, park } = lane;
+      const active = activity(row);
+      const tickets = (Array.isArray(row?.tickets) ? row.tickets : [])
+        .filter(Number.isInteger)
+        .map(ticketNumber)
+        .join(" ");
+      const working =
+        active === "stuck"
+          ? `stuck ${tickets}${row.active_minutes ? ` for ${num(row.active_minutes)}m` : ""}`
+          : `running ${tickets}`;
+      let health = safeState(row);
+      if (health === "paused" || health === "running" || health === "stuck")
+        health = "idle";
+      const lines = [];
+      let held = false;
+      if (pause) {
+        if (active)
+          lines.push(
+            active === "stuck"
+              ? `paused - ${working}`
+              : `paused - finishing ${tickets}`,
+          );
+        const reason = pause.reason ? `: ${esc(pause.reason)}` : "";
+        lines.push(`paused by you${reason}`);
+      } else if (active) lines.push(working);
+      if (park) lines.push(esc(heldText(park, row?.paused_via)));
+      if (!lines.length && holdText(m) && (!row || health === "idle")) {
+        held = true;
+        lines.push("holding new work");
+      }
+      if (!lines.length)
+        lines.push(
+          !row
+            ? "no activity information"
+            : health === "failing"
+              ? `failing ${num(row.ok)}/${num(row.recent)}`
+              : health === "handoff"
+                ? HANDOFF_TEXT
+                : health,
+        );
+      const tone =
+        active === "stuck"
+          ? "stuck"
+          : pause
+            ? "paused"
+            : active
+            ? "running"
+            : park || held
+              ? "paused"
+              : row
+                ? health
+                : "unknown";
+      let limit = "";
+      let button = "";
+      let limitNote = "";
+      let pauseNote = "";
+      if (Number.isFinite(lane.max)) limit = `max ${lane.max}`;
+      if (laneControls() && name) {
+        if (lane.info && !lane.info.fixed && Number.isFinite(lane.max)) {
+          limit = `<label>max ${picker(name, lane.max, lane.info.default, `Limit for ${name}`)}</label>`;
+          limitNote = appliedNote(
+            lane.max,
+            m.applied && { ...m.applied, value: m.applied.lanes?.[name] },
+            m.tick,
+            Date.now(),
+          );
+        }
+        const paused =
+          Array.isArray(m.applied?.paused) && m.applied.paused.includes(name);
+        if (pause || paused)
+          pauseNote = appliedNote(
+            Boolean(pause),
+            m.applied && { ...m.applied, value: paused },
+            m.tick,
+            Date.now(),
+          );
+        // A lane with no limit is gone: only a pause of yours can be lifted.
+        if (lane.max !== null || pause)
+          button = control(
+          pause ? "resume" : "pause",
+          `oe:pause:${name}`,
+          pause ? "Resume" : "Pause",
+          ` data-lane="${esc(name)}" aria-label="${pause ? "Resume" : "Pause"} ${esc(name)}"`,
+        );
+      }
+      // Both waiting reads as one line.
+      if (pauseNote === WAITING && limitNote && limitNote !== WAITING) {
+        limitNote = `${WAITING} (now max ${m.applied.lanes[name]})`;
+        pauseNote = "";
+      }
+      const said = [...new Set([limitNote, pauseNote])].map(noteLine).join("");
+      return `<li class="oe-lane state-${tone}"><span class="lane-engine">${esc(name || "?")}</span><div class="oe-doing">${lines.map((line) => `<p class="lane-detail">${line}</p>`).join("")}</div><span class="oe-limit">${limit}</span><span class="oe-action">${button}</span>${said}${actionNote(`oe:max:${name}`)}${actionNote(`oe:pause:${name}`)}</li>`;
+    }
+    // An entry can also be about a hold left over from a file that is fine again,
+    // which only its text says.
+    const pausesDamaged = (errors) =>
+      objects(errors).some(
+        (e) => fileOf(e) === "pauses" && !/reads fine/.test(e.message),
+      );
+    // Why the scheduler is holding new work back, or "". A damaged pauses file
+    // stops every launch; damaged limits do not.
+    const holdText = (m) =>
+      String(m.applied?.hold || "") ||
+      (pausesDamaged(m.errors)
+        ? "the paused lanes file cannot be read"
+        : m.applied?.pauses_unreadable === true
+          ? "the paused lanes file could not be read at the last check"
+          : "");
+    function queueBar(m) {
+      const word = m.queue
+        ? "paused"
+        : holdText(m)
+          ? "holding new work"
+          : m.queue === undefined
+            ? "unknown"
+            : "running";
+      let buttons = "";
+      if (queueControls())
+        buttons = (
+          m.queue === undefined
+            ? ["pause", "resume"]
+            : [m.queue ? "resume" : "pause"]
+        )
+          .map((want) =>
+            control(
+              "queue",
+              "oe:queue",
+              want === "pause" ? "Pause queue" : "Resume queue",
+              ` data-want="${want}"`,
+            ),
+          )
+          .join("");
+      const count = Number.isFinite(m.running) ? `Running ${m.running}` : "";
+      let total = count;
+      let said = "";
+      if (Number.isFinite(m.total)) {
+        if (laneControls()) {
+          total = `<label>${count ? `${count} of max` : "Max running"} ${picker("", m.total, m.totalDefault, "Limit for all lanes")}</label>`;
+          said = noteLine(
+            appliedNote(
+              m.total,
+              m.applied && { ...m.applied, value: m.applied.total },
+              m.tick,
+              Date.now(),
+            ),
+          );
+        } else total = `${count ? `${count} of max` : "Max running"} ${m.total}`;
+      }
+      return `<div class="oe-queue"><span>Queue: <strong>${word}</strong></span>${buttons}<span class="oe-total">${total}</span>${said}${actionNote("oe:queue")}${actionNote("oe:max:")}</div>`;
+    }
+    const fileOf = (error) =>
+      String(error.file ?? "").match(/pauses|limits/)?.[0];
+    function errorLine(error) {
+      const message = String(error.message ?? "");
+      const command = String(error.command ?? "");
+      const file = fileOf(error);
+      // No command means nothing to reset; an older answer sends none at all.
+      const reset =
+        file && error.command !== "" && laneControls()
+          ? control(
+              "reset",
+              `oe:reset:${file}`,
+              file === "pauses" ? "Reset paused lanes" : "Reset limits",
+              ` data-file="${file}"`,
+            )
+          : "";
+      const how =
+        command && !message.includes(command)
+          ? ` <code>${esc(command)}</code>`
+          : "";
+      return `<div class="oe-error" role="alert"><span>${esc(message)}${how}</span>${reset}${file ? actionNote(`oe:reset:${file}`) : ""}</div>`;
+    }
+    function rowsHTML(m) {
+      let missing = "";
+      if (!m.rows.length)
+        missing = confirmed
+          ? `No status snapshot - showing what Open Engine answered at ${localStamp(new Date(confirmed.at))}`
+          : readError
+            ? `No status snapshot - Open Engine did not answer: ${readError}`
+            : "No status snapshot - asking Open Engine";
+      if (!m.rows.length && confirmed && readError)
+        missing += `. It has not answered since: ${readError}`;
+      const stale = staleNote(snapshot);
+      const hold = holdText(m);
+      // A reset that worked takes its error line with it; keep what it said.
+      const resetNote =
+        note?.key.startsWith("oe:reset:") &&
+        !m.errors.some((e) => note.key === `oe:reset:${fileOf(e)}`)
+          ? actionNote(note.key)
+          : "";
+      return (
+        (framed()
+          ? '<p class="oe-warn">Open Ringside in its own tab to use the controls</p>'
+          : "") +
+        queuePausedBanner(m.queue, queueControls()) +
+        queueBar(m) +
+        (hold
+          ? `<p class="oe-warn">Open Engine is holding new work: ${esc(hold)}</p>`
+          : "") +
+        resetNote +
+        m.errors.map(errorLine).join("") +
+        (m.autoCloud === false
+          ? '<p class="oe-warn">auto-* tickets wait: no cloud lane is free to take them</p>'
+          : "") +
+        (missing ? `<p class="oe-warn">${esc(missing)}</p>` : "") +
+        `<ul class="oe-lanes">${m.lanes
+          .filter((lane) => !gone(lane))
+          .map((lane) => laneRow(lane, m))
+          .join("")}</ul>` +
+        (stale ? `<span class="lanes-stale-note">${esc(stale)}</span>` : "")
+      );
+    }
+    function chipsHTML() {
+      const lanes = Array.isArray(snapshot.lanes) ? snapshot.lanes : [];
+      const banner = queuePausedBanner(snapshot.queue_paused);
+      if (!lanes.length && !banner) return "";
+      const stale = staleNote(snapshot);
+      return (
         banner +
         lanes.map(chipFor).join("") +
-        (note ? `<span class="lanes-stale-note">${esc(note)}</span>` : "");
-      panel.hidden = false;
+        (stale ? `<span class="lanes-stale-note">${esc(stale)}</span>` : "")
+      );
     }
-    async function fetchLanes() {
+    // Redrawing would close a picker the operator has open.
+    function pickerOpen() {
+      const focused = document.activeElement;
       try {
-        render(await request("/api/lanes"));
+        return Boolean(
+          focused && panel.contains(focused) && focused.matches(":open"),
+        );
       } catch (_) {
-        // Keep the last-known chips on a failed fetch.
+        return false; // a browser without :open
       }
     }
+    function render(force = false) {
+      if (!snapshot) return;
+      readStateIfNeeded();
+      if (!force && pickerOpen()) return;
+      const rows = offered("oe_queue");
+      const html = rows ? rowsHTML(model()) : chipsHTML();
+      panel.classList.toggle("lanes-rows", rows);
+      panel.classList.toggle(
+        "lanes-stale",
+        Boolean(html && staleNote(snapshot)),
+      );
+      panel.hidden = !html;
+      // Compared with what was last drawn: the browser rewrites innerHTML.
+      if (html === drawn) return;
+      drawn = html;
+      // Only rows have anything that can hold the focus.
+      if (rows) replace(panel, html);
+      else panel.innerHTML = html;
+    }
+
+    async function fetchLanes() {
+      const number = ++sent;
+      try {
+        const payload = await request("/api/lanes");
+        if (number <= shown) return;
+        shown = number;
+        snapshot = payload && typeof payload === "object" ? payload : {};
+        readStateIfNeeded(true);
+        render();
+      } catch (_) {
+        // Keep the last-known lanes on a failed fetch.
+      }
+    }
+    // Starts a process on the server, so it is asked only when the snapshot
+    // cannot answer: which lanes have a picker, or what to show without one.
+    // Returns the error of a read that failed. A fresh read skips the server's
+    // cache.
+    async function readState(fresh = false) {
+      const before = actions;
+      try {
+        const answer = await request(
+          "/api/oe/state",
+          "json",
+          ACTION_TIMEOUT_MS,
+          fresh ? { "X-Ringside-Fresh": "1" } : null,
+        );
+        // An action started since: this answer may be from before it.
+        if (before !== actions) return;
+        if (!answer?.ok || !answer.state)
+          throw Object.assign(
+            new Error(answer?.error?.message || "no answer"),
+            { code: answer?.error?.code },
+          );
+        // From when the read started: a snapshot from after that is newer.
+        const at = Date.now() - (Number(answer.age_s) || 0) * 1000;
+        confirmed = { state: answer.state, at };
+        unsure = false;
+        readError = "";
+      } catch (error) {
+        if (before !== actions) return;
+        readError = error.message;
+        readFailedAt = Date.now();
+        return error;
+      }
+    }
+    // polled: a new snapshot answer has just arrived.
+    function readStateIfNeeded(polled = false) {
+      if (busy || reading || !offered("oe_queue")) return;
+      const rows = objects(snapshot.lanes).length;
+      // With no snapshot the answer is all there is: ask again once a minute.
+      const due =
+        polled && !rows && Date.now() - confirmed?.at >= STATE_RETRY_MS;
+      if (confirmed && !unsure && !due) return;
+      if (rows && !laneControls()) return;
+      if (Date.now() - readFailedAt < STATE_RETRY_MS) return;
+      reading = true;
+      readState().finally(() => {
+        reading = false;
+        render();
+      });
+    }
+
+    // null when no answer came back, so whether it happened is unknown.
+    async function post(action, args) {
+      try {
+        const response = await fetch("/api/oe/action", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, args }),
+          signal: AbortSignal.timeout(ACTION_TIMEOUT_MS),
+        });
+        const answer = await response.json();
+        return typeof answer?.ok === "boolean" ? answer : null;
+      } catch (_) {
+        return null;
+      }
+    }
+    // Disabling and redrawing both drop focus; put it back on the same control.
+    function refocus(key) {
+      const focused = document.activeElement;
+      if (focused && focused !== document.body) return;
+      [...panel.querySelectorAll("[data-focus]")]
+        .find((n) => n.dataset.focus === key)
+        ?.focus({ preventScroll: true });
+    }
+    async function act(action, args, key) {
+      if (busy || !queueControls()) return null;
+      busy = true;
+      note = null;
+      actions++;
+      render(true);
+      const answer = await post(action, args);
+      // Snapshots asked for before now may predate the change.
+      shown = sent;
+      const code = answer?.error?.code;
+      if (answer?.ok && answer.state) {
+        confirmed = { state: answer.state, at: Date.now() };
+        unsure = false;
+      } else if (!answer || code === "unknown_result" || code === "internal") {
+        unsure = true;
+        if ((await readState())?.code === "busy") {
+          await new Promise((resolve) => setTimeout(resolve, BUSY_RETRY_MS));
+          await readState();
+        }
+      }
+      if (answer?.error?.code !== "needs_confirm")
+        note = {
+          key,
+          error: !answer?.ok,
+          at: Date.now(),
+          text: !answer
+            ? "The connection dropped, so the result is unknown."
+            : answer.ok
+              ? String(answer.message ?? "")
+              : `${answer.error?.message || code || "refused"}${code === "internal" ? " - the result is unknown" : ""}`,
+        };
+      busy = false;
+      render(true);
+      refocus(key);
+      await fetchLanes();
+      return answer;
+    }
+
+    // One dialog for both questions. Null when cancelled, else the reason typed.
+    function ask({ title, message, ok, reason = false, careful = false }) {
+      const dialog = $("oe-dialog");
+      if (dialog.open) return Promise.resolve(null);
+      $("oe-dialog-title").textContent = title;
+      $("oe-dialog-message").textContent = message;
+      $("oe-dialog-ok").textContent = ok;
+      $("oe-reason-row").hidden = !reason;
+      $("oe-reason").value = "";
+      dialog.returnValue = "";
+      return new Promise((resolve) => {
+        dialog.addEventListener(
+          "close",
+          () =>
+            resolve(
+              dialog.returnValue === "ok" ? $("oe-reason").value.trim() : null,
+            ),
+          { once: true },
+        );
+        dialog.showModal();
+        // A key press must not confirm something that cannot be taken back, or
+        // that was not on screen when it was made.
+        if (careful) $("oe-dialog-cancel").focus();
+      });
+    }
+    // Asks, and on Cancel puts the focus back.
+    async function askAt(key, question) {
+      const answer = await ask(question);
+      if (answer === null) refocus(key);
+      return answer;
+    }
+    async function toggleQueue(want) {
+      const queue = model().queue;
+      const key = "oe:queue";
+      if (want ? want === "pause" : !queue) {
+        const reason = await askAt(key, {
+          title: "Pause the queue?",
+          message:
+            "Nothing new starts until you resume. Claimed tickets are finished.",
+          ok: "Pause queue",
+          reason: true,
+        });
+        if (reason !== null) await act("queue.pause", { reason }, key);
+        return;
+      }
+      const seen = queue && {
+        reason: queue.reason || "",
+        since: queue.paused_at,
+        corrupt: queue.corrupt === true,
+      };
+      await liftPause("", seen, key, "queue.resume", {});
+    }
+    // The pause in Open Engine's answer, on a lane or (no name) the queue: null
+    // when there is none, undefined when the answer cannot tell.
+    function pauseIn(answer, name) {
+      if (name) {
+        const lane = objects(answer.lanes).find((l) => l.lane === name);
+        if (!lane || pausesDamaged(answer.errors)) return undefined;
+        return lane.pause
+          ? { reason: lane.pause.reason || "", since: lane.pause.at }
+          : null;
+      }
+      const queue = answer.queue;
+      if (!queue) return undefined;
+      return queue.paused
+        ? {
+            reason: queue.reason || "",
+            since: queue.at,
+            corrupt: queue.corrupt === true,
+          }
+        : null;
+    }
+    const second = (time) => Math.floor(Date.parse(time) / 1000) || 0;
+    // seen is the pause on screen, or undefined when it could not be read.
+    async function liftPause(name, seen, key, action, args) {
+      // A pause known to have no reason has nothing to ask about.
+      let quiet = Boolean(seen) && !seen.reason && !seen.corrupt;
+      for (let shownPause = seen; ; quiet = false) {
+        const unread = !shownPause || shownPause.corrupt;
+        if (!quiet) {
+          const answer = await askAt(key, {
+            title: name ? `Resume ${name}?` : "Resume the queue?",
+            message: shownPause?.reason
+              ? `It was paused: ${shownPause.reason}`
+              : unread
+                ? "The reason it was paused could not be read."
+                : "It is now paused with no reason given.",
+            ok: name ? "Resume" : "Resume queue",
+            // After a read it opens seconds after the click.
+            careful: shownPause !== seen,
+          });
+          if (answer === null) return;
+        }
+        // It may have changed since it was shown: read it again.
+        busy = true;
+        actions++;
+        note = { key, at: Date.now(), text: "Reading the pause again…" };
+        render(true);
+        const failed = await readState(true);
+        busy = false;
+        const now = failed ? undefined : pauseIn(confirmed.state, name);
+        // Each pause has its own time. Its text can differ between the snapshot
+        // and the answer, which shortens paths.
+        const sameReason = now?.reason === (shownPause?.reason ?? "");
+        const times = [second(shownPause?.since), second(now?.since)];
+        const samePause = times.every(Boolean)
+          ? times[0] === times[1]
+          : sameReason;
+        // Unknown is sent once the question has said so, or it could never be
+        // lifted here. For a lane Open Engine has the file and answers itself.
+        const send =
+          now === undefined
+            ? unread || Boolean(name && !failed)
+            : now &&
+              (unread
+                ? sameReason
+                : !now.corrupt && (samePause || (quiet && sameReason)));
+        note =
+          now === null
+            ? {
+                key,
+                at: Date.now(),
+                text: "It is not paused, so nothing was sent.",
+              }
+            : null;
+        render(true);
+        if (send) break;
+        refocus(key);
+        if (now === null) return;
+        shownPause = now;
+      }
+      await act(action, args, key);
+    }
+    async function toggleLane(name, resume) {
+      const lane = model().lanes.find((l) => l.name === name);
+      if (!lane) return;
+      const key = `oe:pause:${name}`;
+      if (!resume) {
+        const reason = await askAt(key, {
+          title: `Pause ${name}?`,
+          message:
+            "No new tickets start on it until you resume. Claimed tickets are finished.",
+          ok: "Pause",
+          reason: true,
+        });
+        if (reason !== null)
+          await act("lane.pause", { lane: name, reason }, key);
+        return;
+      }
+      const seen = lane.pause && {
+        reason: lane.pause.reason || "",
+        since: lane.pause.at,
+      };
+      await liftPause(name, seen, key, "lane.resume", { lane: name });
+    }
+    async function reset(file) {
+      const key = `oe:reset:${file}`;
+      const answer = await act("controls.reset", { file }, key);
+      if (answer?.error?.code !== "needs_confirm") return;
+      const listed = [answer.error.lanes ?? answer.lanes ?? []].flat();
+      const yes = await askAt(key, {
+        title: "Reset paused lanes?",
+        message: `${answer.error.message ?? ""}\nLanes: ${listed.join(", ")}`,
+        ok: "Reset",
+        careful: true,
+      });
+      if (yes !== null)
+        await act("controls.reset", { file, confirm: true }, key);
+    }
+    state.lanesPanel = {
+      render: () => render(),
+      click(data) {
+        if (busy || !queueControls()) return;
+        if (data.oe === "queue") toggleQueue(data.want);
+        else if (!laneControls()) return;
+        else if (data.oe === "reset") reset(data.file);
+        else toggleLane(data.lane, data.oe === "resume");
+      },
+      pick({ oeMax: target }, value) {
+        if (!laneControls()) return;
+        const max = value === "reset" ? null : Number(value);
+        act(
+          "limits.set",
+          target ? { lane: target, max } : { total: max },
+          `oe:max:${target}`,
+        );
+      },
+    };
     fetchLanes();
     setInterval(fetchLanes, LANES_REFRESH_MS);
   }
@@ -1404,12 +2156,13 @@
       )
       .join("");
   }
-  async function request(path, type = "json", timeoutMs = 0) {
+  async function request(path, type = "json", timeoutMs = 0, headers = null) {
     if (!path || !path.startsWith("/"))
       throw new Error("Invalid local resource");
     const base = bridge ? await bridge.serverURL : "";
     const response = await fetch(base + path, {
       cache: "no-store",
+      ...(headers && { headers }),
       ...(timeoutMs && { signal: AbortSignal.timeout(timeoutMs) }),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -1429,6 +2182,8 @@
     state.runError = "";
     state.updated = Date.now();
     renderRuns();
+    // The controls on offer and the tickets' repos both come with the runs.
+    state.lanesPanel?.render();
   }
   async function fetchRuns() {
     return poll("runs", async () => {
@@ -1543,6 +2298,7 @@
   document.addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
+    if (button.dataset.oe) state.lanesPanel?.click(button.dataset);
     if (button.dataset.step !== undefined)
       toggleStep(button.dataset.in, button.dataset.step);
     if (button.dataset.view) showView(button.dataset.view);
@@ -1584,6 +2340,11 @@
         renderOutputs();
       }
     }
+  });
+  document.addEventListener("change", (event) => {
+    const data = event.target.dataset;
+    if (data?.oeMax !== undefined)
+      state.lanesPanel?.pick(data, event.target.value);
   });
   // A closed log has no height to follow, so opening it goes to the end.
   $("raw-log").addEventListener("toggle", () => {
@@ -1651,8 +2412,37 @@
     e.preventDefault();
     showView("runs");
   };
+  // Keys that change a closed picker's value: on Windows each press would save.
+  const STEP_KEYS = new Set([
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+  ]);
+  function stepsClosedPicker(e) {
+    if (e.target?.dataset?.oeMax === undefined) return false;
+    if (e.altKey || e.ctrlKey || e.metaKey) return false;
+    // A single character is type-ahead; Space opens the list.
+    if (!STEP_KEYS.has(e.key) && (e.key.length !== 1 || e.key === " "))
+      return false;
+    try {
+      return !e.target.matches(":open");
+    } catch (_) {
+      return true; // a browser without :open sends no keys from an open list
+    }
+  }
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || $("settings").open || $("health-dialog").open)
+    if (stepsClosedPicker(e)) e.preventDefault();
+    if (
+      e.key !== "Escape" ||
+      $("settings").open ||
+      $("health-dialog").open ||
+      $("oe-dialog").open
+    )
       return;
     if (state.compact) setCompact(false);
     if (state.view === "logs") $("back-to-run").click();

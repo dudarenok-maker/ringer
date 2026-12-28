@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from ringer import MODEL_SCOREBOARD_COLUMNS, PersistentHudServer  # noqa: E402
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 
 
 def write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:

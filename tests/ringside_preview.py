@@ -105,7 +105,9 @@ def main() -> None:
         root = Path(temp)
         # Isolate the active-run registry and scoreboard; no live state is touched.
         os.environ["RINGER_HOME"] = str(root / "ringer-home")
-        # Same for Open Engine: never read this machine's lane file or run its doctor.
+        # Same for Open Engine: never read this machine's lane file, run its doctor
+        # or let a button reach its queue.
+        ringer.OPEN_ENGINE_HOME = root / "open-engine"
         ringer.OPEN_ENGINE_LANE_STATUS_PATH = root / "lane-status.json"
         ringer.read_open_engine_doctor_health = lambda **_kwargs: {"tickets":[], "engines":[], "errors":[], "partial":False}
         if not args.empty:
