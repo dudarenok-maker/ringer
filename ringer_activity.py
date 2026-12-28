@@ -262,7 +262,7 @@ class _Parser:
         # "stopped" is reported when the session is next resumed, not when it stopped.
         if found[1] == "stopped":
             at = None
-        for task_id in re.findall(r"<task-id>([^<]*)</task-id>", head):
+        for task_id in re.findall(r"<task-id>([^<]+)</task-id>", head):
             self.notices.setdefault(task_id, (status, at))
             self._settle(task_id, *self.notices[task_id])
 
@@ -422,6 +422,10 @@ class ActivityStore:
         self._sessions.move_to_end(main)
         parser = self._parser(session, subagents[agent] if agent else main)
         self._link(session, parser, subagents)
+        if agent:
+            # A subagent's command is often reported only in the main transcript.
+            for task_id, notice in self._parser(session, main).notices.items():
+                parser._settle(task_id, *notice)
         # The session just viewed stays whole, even if it alone is over the budget.
         while len(self._sessions) > 1 and sum(len(s.parsers) for s in self._sessions.values()) > self.max_parsers:
             self._sessions.popitem(last=False)

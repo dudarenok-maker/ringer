@@ -173,6 +173,19 @@ class ActivityTests(unittest.TestCase):
         self.append(rec("user", "21:20:49", block, toolUseResult=stopped))
         self.assertEqual(("stopped", 40.0), self.outcome())
 
+    def test_a_subagents_command_is_settled_by_a_notice_in_the_main_transcript(self) -> None:
+        path = self.launch_background_agent()
+        self.append(rec("assistant", "21:20:09", call("s2", "Bash", command="make")), path)
+        block = {"type": "tool_result", "tool_use_id": "s2", "content": STARTED, "is_error": False}
+        self.append(rec("user", "21:20:10", block, toolUseResult={"backgroundTaskId": "b1"}), path)
+        cursor = self.store.steps(TASKDIR, agent="aa")["cursor"]
+        self.assertEqual("background", self.step("s2", agent="aa")["status"])
+        self.append(notice_records("completed", "21:21:10")["queue"])
+        changed = self.steps(since=cursor, agent="aa")
+        self.assertEqual([("s2", "ok", 61.0)], [(s["id"], s["status"], s["duration_s"]) for s in changed])
+        fresh = ringer_activity.ActivityStore(self.projects)
+        self.assertEqual("ok", fresh.steps(TASKDIR, agent="aa")["steps"][-1]["status"])
+
     def test_a_notice_does_not_end_or_extend_a_subagent(self) -> None:
         path = self.launch_background_agent()
         self.append(result_for("s1", ts="21:21:30"), path)
