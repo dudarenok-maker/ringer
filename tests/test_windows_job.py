@@ -237,7 +237,7 @@ class WindowsJobProcessTests(unittest.IsolatedAsyncioTestCase):
         import socket
         import types
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmpdir = Path(tmp)
             go, pidfile = tmpdir / "go", tmpdir / "hud.pid"
             fake_hud = tmpdir / "fake_hud.py"
