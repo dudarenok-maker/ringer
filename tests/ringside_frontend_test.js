@@ -76,6 +76,7 @@ function environment(payload, native = false, globals = {}) {
     timers = [],
     calls = [],
     posts = [],
+    reads = [],
     delays = [],
     timeouts = [];
   const el = (id) => {
@@ -138,6 +139,8 @@ function environment(payload, native = false, globals = {}) {
       },
       fetch: async (url, options) => {
         calls.push(url);
+        if (String(url).endsWith("/api/oe/state"))
+          reads.push(options?.headers?.["Cache-Control"] ?? "");
         let resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
         if (options?.method === "POST") {
           posts.push({
@@ -176,6 +179,7 @@ function environment(payload, native = false, globals = {}) {
     timers,
     calls,
     posts,
+    reads,
     window,
     timeouts,
     expire: () => timeouts.forEach((t) => t.fire()),
@@ -1370,6 +1374,10 @@ function controlsFixture(change = () => {}) {
       "cline-qwen-local": 1,
     },
     paused: ["cline-glm"],
+    written_utc: ago(9),
+    pauses_unreadable: false,
+    limits_unreadable: false,
+    hold: null,
   };
   const pause = { reason: "account expired", by: "mike", at: ago(60) };
   const row = (engine, extra) => ({
@@ -1512,7 +1520,7 @@ async function controlsPage(change, globals) {
   const answer = async (value, reason = "") => {
     assert.equal(dialog.open, true, "no dialog is open");
     env.el("oe-reason").value = reason;
-    dialog.returnValue = value;
+    if (value !== undefined) dialog.returnValue = value;
     dialog.open = false;
     dialog.events.close();
     await settle();
@@ -2257,6 +2265,180 @@ async function droppedLanes() {
   assert.match(page.lane("gone-paused"), />Resume<\/button>/);
 }
 
+async function resumeQuestions() {
+  const message = (page) => page.env.el("oe-dialog-message").textContent;
+  const withQueue = (queue) =>
+    controlsPage(({ lanes }) => (lanes.queue_paused = queue));
+  const read = (page, change) => {
+    const state = structuredClone(page.state);
+    change(state);
+    page.payload["/api/oe/state"] = { v: 1, ok: true, state };
+  };
+  const queueAt = ago(5);
+
+  // A queue with a reason is asked about, and Cancel or Escape send nothing.
+  const tea = await withQueue({ paused_at: queueAt, reason: "tea" });
+  await tea.click({ oe: "queue", want: "resume" });
+  assert.match(message(tea), /It was paused: tea/);
+  assert.equal(tea.env.el("oe-reason-row").hidden, true);
+  await tea.answer("cancel");
+  same(tea.sent(), []);
+  await tea.click({ oe: "queue", want: "resume" });
+  await tea.answer("ok");
+  same(tea.sent(), [{ action: "queue.resume", args: {} }]);
+  // The read after OK is a fresh one; the first may be a cached one.
+  same(tea.env.reads, ["", "max-age=0"]);
+
+  // A corrupt flag, or nothing read at all: ask, and say so.
+  const corrupt = await withQueue({ corrupt: true });
+  await corrupt.click({ oe: "queue", want: "resume" });
+  assert.match(message(corrupt), /could not be read/);
+  same(corrupt.sent(), []);
+  await corrupt.answer("ok");
+  same(corrupt.sent(), [{ action: "queue.resume", args: {} }]);
+  for (const answer of [
+    { v: 1, ok: false, error: { code: "internal", message: "broken <b>" } },
+    held().promise,
+  ]) {
+    const dark = await controlsPage(({ payload }) => {
+      payload["/api/lanes"] = {};
+      payload["/api/oe/state"] = answer;
+    });
+    await dark.click({ oe: "queue", want: "resume" });
+    assert.match(message(dark), /could not be read/);
+    await dark.answer("ok");
+    dark.env.expire();
+    await settle();
+    same(dark.sent(), []);
+    assert.match(dark.html(), /class="oe-note error"[^>]*>[^<]*nothing was sent/);
+    assert.doesNotMatch(dark.html(), /<b>/);
+  }
+
+  // Another pause than the one shown is asked about again.
+  const other = await withQueue({ paused_at: queueAt, reason: "tea" });
+  read(other, (s) => (s.queue.reason = "disk"));
+  await other.click({ oe: "queue", want: "resume" });
+  await other.answer("ok");
+  same(other.sent(), []);
+  assert.match(message(other), /It was paused: disk/);
+  await other.answer("ok");
+  same(other.sent(), [{ action: "queue.resume", args: {} }]);
+
+  // So is the same reason given at another time, on a lane.
+  const again = await controlsPage();
+  const at = ago(1);
+  read(again, (s) => (s.lanes[2].pause.at = at));
+  await again.click({ oe: "resume", lane: "cline-glm" });
+  await again.answer("ok");
+  same(again.sent(), []);
+  assert.match(message(again), /account expired/);
+  await again.answer();
+  same(again.sent(), []);
+
+  // Already gone: say so and send nothing.
+  const gone = await controlsPage();
+  read(gone, (s) => (s.lanes[2].pause = null));
+  await gone.click({ oe: "resume", lane: "cline-glm" });
+  await gone.answer("ok");
+  same(gone.sent(), []);
+  assert.equal(Boolean(gone.dialog.open), false, "asked again");
+  assert.match(gone.lane("cline-glm"), />It is not paused, so nothing was sent\.</);
+  assert.match(gone.lane("cline-glm"), />Pause<\/button>/);
+
+  // While the read is out the row says so and nothing can be pressed.
+  const slow = await controlsPage();
+  const reply = held();
+  slow.payload["/api/oe/state"] = reply.promise;
+  await slow.click({ oe: "resume", lane: "cline-glm" });
+  await slow.answer("ok");
+  assert.match(slow.lane("cline-glm"), /class="oe-note done"[^>]*>Reading the pause again/);
+  for (const tag of controlTags(slow.html())) assert.match(tag, / disabled/);
+  reply.release({ v: 1, ok: true, state: structuredClone(slow.state) });
+  await settle();
+  same(slow.sent(), [{ action: "lane.resume", args: { lane: "cline-glm" } }]);
+}
+
+async function damagedFiles() {
+  const entry = (file, extra) => ({
+    file: `lane-${file}.json`,
+    message: "m",
+    command: `oe controls reset ${file}`,
+    ...extra,
+  });
+  const word = (page) => page.html().match(/Queue: <strong>([^<]*)</)[1];
+  const unread = await controlsPage(
+    ({ applied }) => (applied.pauses_unreadable = true),
+  );
+  assert.equal(word(unread), "holding new work");
+  assert.match(
+    unread.html(),
+    />Open Engine is holding new work: the paused lanes file cannot be read</,
+  );
+  assert.match(unread.lane("claude-opus"), /^state-paused"/);
+  assert.match(unread.lane("claude-opus"), />holding new work</);
+  assert.match(unread.lane("claude"), />running /);
+
+  // The state answer says so before any check has written it down.
+  const reported = await controlsPage(({ payload, state }) => {
+    const now = structuredClone(state);
+    now.errors = [entry("pauses")];
+    payload["/api/oe/state"] = { v: 1, ok: true, state: now };
+  });
+  assert.equal(word(reported), "holding new work");
+  assert.match(reported.lane("claude-opus"), />holding new work</);
+
+  // Damaged limits do not stop work.
+  const limits = await controlsPage(({ applied, lanes }) => {
+    applied.limits_unreadable = true;
+    lanes.controls_error = [entry("limits")];
+  });
+  assert.equal(word(limits), "running");
+  assert.match(limits.lane("claude-opus"), />idle</);
+
+  // No command: the file reads fine again, so no hold and nothing to reset.
+  const fine = await controlsPage(
+    ({ lanes }) => (lanes.controls_error = [entry("pauses", { command: "" })]),
+  );
+  assert.equal(word(fine), "running");
+  assert.doesNotMatch(fine.html(), /data-oe="reset"/);
+  const older = await controlsPage(
+    ({ lanes }) =>
+      (lanes.controls_error = [entry("pauses", { command: undefined })]),
+  );
+  assert.match(older.html(), /data-oe="reset"/);
+}
+
+async function actionEdges() {
+  const reply = held();
+  const page = await controlsPage(({ payload }) => {
+    payload["POST /api/oe/action"] = reply.promise;
+  });
+  await page.pick({ oeMax: "claude" }, "3");
+  assert.equal(page.env.timeouts.at(-1).ms, 30000);
+  page.env.expire();
+  await settle();
+  assert.match(page.lane("claude"), />The connection dropped/);
+
+  page.payload["POST /api/oe/action"] = {
+    v: 1,
+    ok: true,
+    message: "<img src=x>",
+    state: page.state,
+  };
+  await page.pick({ oeMax: "claude" }, "3");
+  assert.doesNotMatch(page.html(), /<img/);
+  assert.match(page.lane("claude"), />&lt;img src=x&gt;</);
+
+  await page.click({ oe: "pause", lane: "claude" });
+  assert.equal(page.env.el("oe-reason-row").hidden, false);
+  await page.answer("ok");
+  // Escape after an OK is not another OK.
+  await page.click({ oe: "pause", lane: "claude" });
+  const count = page.sent().length;
+  await page.answer();
+  assert.equal(page.sent().length, count);
+}
+
 // The banner names the command only where there is no button for it.
 async function queueBanner() {
   const banner = (html) =>
@@ -2404,6 +2586,9 @@ async function resetsAndNotes() {
   await lostSnapshot();
   await droppedLanes();
   await queueBanner();
+  await resumeQuestions();
+  await damagedFiles();
+  await actionEdges();
   await automaticParks();
   await schedulerState();
   await lostAnswers();

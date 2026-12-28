@@ -1082,6 +1082,7 @@
       if (health === "paused" || health === "running" || health === "stuck")
         health = "idle";
       const lines = [];
+      let held = false;
       if (pause) {
         if (active)
           lines.push(
@@ -1093,6 +1094,10 @@
         lines.push(`paused by you${reason}`);
       } else if (active) lines.push(working);
       if (park) lines.push(esc(heldText(park, row?.paused_via)));
+      if (!lines.length && holdText(m) && (!row || health === "idle")) {
+        held = true;
+        lines.push("holding new work");
+      }
       if (!lines.length)
         lines.push(
           !row
@@ -1110,7 +1115,7 @@
             ? "paused"
             : active
             ? "running"
-            : park
+            : park || held
               ? "paused"
               : row
                 ? health
@@ -1156,8 +1161,15 @@
       const said = [...new Set([limitNote, pauseNote])].map(noteLine).join("");
       return `<li class="oe-lane state-${tone}"><span class="lane-engine">${esc(name || "?")}</span><div class="oe-doing">${lines.map((line) => `<p class="lane-detail">${line}</p>`).join("")}</div><span class="oe-limit">${limit}</span><span class="oe-action">${button}</span>${said}${actionNote(`oe:max:${name}`)}${actionNote(`oe:pause:${name}`)}</li>`;
     }
+    // A damaged pauses file stops every launch; damaged limits do not. An error
+    // with an empty command is about a file that reads fine again.
+    const pausesDamaged = (m) =>
+      m.applied?.pauses_unreadable === true ||
+      m.errors.some((e) => fileOf(e) === "pauses" && e.command !== "");
     // Why the scheduler is holding new work back, or "".
-    const holdText = (m) => String(m.applied?.hold || "");
+    const holdText = (m) =>
+      String(m.applied?.hold || "") ||
+      (pausesDamaged(m) ? "the paused lanes file cannot be read" : "");
     function queueBar(m) {
       const word = m.queue
         ? "paused"
@@ -1206,8 +1218,9 @@
       const message = String(error.message ?? "");
       const command = String(error.command ?? "");
       const file = fileOf(error);
+      // No command means nothing to reset; an older answer sends none at all.
       const reset =
-        file && laneControls()
+        file && error.command !== "" && laneControls()
           ? control(
               "reset",
               `oe:reset:${file}`,
@@ -1318,8 +1331,9 @@
     }
     // Starts a process on the server, so it is asked only when the snapshot
     // cannot answer: which lanes have a picker, or what to show without one.
-    // Returns the error code of a read that failed.
-    async function readState() {
+    // Returns the error of a read that failed. A fresh read skips the server's
+    // cache.
+    async function readState(fresh = false) {
       const before = actions;
       const at = Date.now();
       try {
@@ -1327,6 +1341,7 @@
           "/api/oe/state",
           "json",
           ACTION_TIMEOUT_MS,
+          fresh ? { "Cache-Control": "max-age=0" } : null,
         );
         // An action started since: this answer may be from before it.
         if (before !== actions) return;
@@ -1342,7 +1357,7 @@
         if (before !== actions) return;
         readError = error.message;
         readFailedAt = Date.now();
-        return error.code;
+        return error;
       }
     }
     // polled: a new snapshot answer has just arrived.
@@ -1401,7 +1416,7 @@
         unsure = false;
       } else if (!answer || code === "unknown_result" || code === "internal") {
         unsure = true;
-        if ((await readState()) === "busy") {
+        if ((await readState())?.code === "busy") {
           await new Promise((resolve) => setTimeout(resolve, BUSY_RETRY_MS));
           await readState();
         }
@@ -1468,16 +1483,76 @@
         if (reason !== null) await act("queue.pause", { reason }, key);
         return;
       }
-      if (
-        queue?.reason &&
-        (await askAt(key, {
-          title: "Resume the queue?",
-          message: `It was paused: ${queue.reason}`,
-          ok: "Resume queue",
-        })) === null
-      )
+      const seen = queue && {
+        reason: queue.reason || "",
+        since: queue.paused_at,
+        corrupt: queue.corrupt === true,
+      };
+      await liftPause("", seen, key, "queue.resume", {});
+    }
+    // The pause in Open Engine's answer, on a lane or (no name) the queue.
+    function pauseIn(answer, name) {
+      if (name) {
+        const pause = objects(answer.lanes).find((l) => l.lane === name)?.pause;
+        return pause
+          ? { reason: pause.reason || "", since: pause.at }
+          : null;
+      }
+      const queue = answer.queue;
+      return queue?.paused
+        ? { reason: queue.reason || "", since: queue.at }
+        : null;
+    }
+    const second = (time) => Math.floor(Date.parse(time) / 1000) || 0;
+    // seen is the pause on screen, or undefined when it could not be read.
+    async function liftPause(name, seen, key, action, args) {
+      // A pause known to have no reason has nothing to ask about.
+      if (seen && !seen.reason && !seen.corrupt) {
+        await act(action, args, key);
         return;
-      await act("queue.resume", {}, key);
+      }
+      for (let shownPause = seen; ; ) {
+        const why = shownPause?.reason
+          ? `It was paused: ${shownPause.reason}`
+          : !shownPause || shownPause.corrupt
+            ? "The reason it was paused could not be read."
+            : "It is now paused with no reason given.";
+        const answer = await askAt(key, {
+          title: name ? `Resume ${name}?` : "Resume the queue?",
+          message: why,
+          ok: name ? "Resume" : "Resume queue",
+        });
+        if (answer === null) return;
+        // It may have changed while the question was open: read it again.
+        busy = true;
+        actions++;
+        note = { key, at: Date.now(), text: "Reading the pause again…" };
+        render(true);
+        const failed = await readState(true);
+        busy = false;
+        const now = !failed && pauseIn(confirmed.state, name);
+        const changed =
+          now &&
+          (now.reason !== (shownPause?.reason ?? "") ||
+            (Boolean(shownPause?.since) &&
+              second(shownPause.since) !== second(now.since)));
+        note = null;
+        if (failed || !now)
+          note = {
+            key,
+            error: Boolean(failed),
+            at: Date.now(),
+            text: failed
+              ? `The pause could not be read again, so nothing was sent: ${failed.message}`
+              : "It is not paused, so nothing was sent.",
+          };
+        render(true);
+        if (now && !changed) break;
+        refocus(key);
+        if (!now) return;
+        shownPause = now;
+      }
+      await act(action, args, key);
     }
     async function toggleLane(name, resume) {
       const lane = model().lanes.find((l) => l.name === name);
@@ -1495,17 +1570,11 @@
           await act("lane.pause", { lane: name, reason }, key);
         return;
       }
-      const why = lane.pause?.reason;
-      if (
-        why &&
-        (await askAt(key, {
-          title: `Resume ${name}?`,
-          message: `It was paused: ${why}`,
-          ok: "Resume",
-        })) === null
-      )
-        return;
-      await act("lane.resume", { lane: name }, key);
+      const seen = lane.pause && {
+        reason: lane.pause.reason || "",
+        since: lane.pause.at,
+      };
+      await liftPause(name, seen, key, "lane.resume", { lane: name });
     }
     async function reset(file) {
       const key = `oe:reset:${file}`;
@@ -2062,12 +2131,13 @@
       )
       .join("");
   }
-  async function request(path, type = "json", timeoutMs = 0) {
+  async function request(path, type = "json", timeoutMs = 0, headers = null) {
     if (!path || !path.startsWith("/"))
       throw new Error("Invalid local resource");
     const base = bridge ? await bridge.serverURL : "";
     const response = await fetch(base + path, {
       cache: "no-store",
+      ...(headers && { headers }),
       ...(timeoutMs && { signal: AbortSignal.timeout(timeoutMs) }),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);

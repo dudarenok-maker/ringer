@@ -436,6 +436,21 @@ class OpenEngineRouteTests(unittest.TestCase):
             self.get("/api/oe/state")
         self.assertEqual(2, len(self.runner.calls))
 
+    def test_a_snapshot_written_since_the_read_drops_the_cached_state(self) -> None:
+        self.lane_status.write_text("{}", encoding="utf-8")
+        for offset, reads in ((-60, 1), (60, 2)):
+            self.get("/api/oe/state")
+            stamp = time.time() + offset
+            os.utime(self.lane_status, (stamp, stamp))
+            self.get("/api/oe/state")
+            self.assertEqual(reads, len(self.runner.calls))
+
+    def test_a_reload_of_the_state_is_read_again(self) -> None:
+        headers = {"Host": f"127.0.0.1:{self.port}", "Cache-Control": "max-age=0"}
+        self.get("/api/oe/state")
+        self.assertEqual(200, self.request("GET", "/api/oe/state", headers)[0])
+        self.assertEqual(2, len(self.runner.calls))
+
     def test_a_slow_state_read_does_not_make_an_action_busy(self) -> None:
         release, thread, read = self.held(lambda: self.get("/api/oe/state"))
         self.assertEqual(200, self.post()[0])

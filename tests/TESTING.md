@@ -84,7 +84,8 @@ interactively launched (the browser is Ringer's primary operator interface).
 
 ## Ringside queue and lane controls
 
-Status: not yet run in a browser; the Node checks cover the logic
+Status: pause, resume, lane limits, the total, queue pause, keyboard and focus
+were run in a browser at 1440, 700 and 400 px; the Node checks cover the logic
 
 Purpose: click every pause, resume and limit control against a real
 `oe-api.ps1` without touching the real queue.
