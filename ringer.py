@@ -2356,6 +2356,30 @@ class ProcessTree:
         return count
 
 
+# Held over scan, render and write: one index scan at a time in a process, and an
+# older one never lands over a newer.
+_INDEX_LOCK = threading.Lock()
+INDEX_REFRESH_S = 5.0
+INDEX_CPU_SHARE = 0.1  # of one core: a costly refresh is followed by a longer pause
+FINAL_INDEX_WRITES = 3  # tries at most: a write can fail, or a run can end under it
+
+
+@contextlib.contextmanager
+def interruptible(lock: threading.Lock) -> Iterable[None]:
+    """Hold lock, polling for it so that Ctrl+C can end the wait.
+
+    A blocking acquire will not do on Windows: a Ctrl+C that arrives during one
+    is raised as it returns, which can be with the lock taken and unrecorded."""
+    held = False
+    try:
+        while not (held := lock.acquire(blocking=False)):
+            time.sleep(0.05)
+        yield
+    finally:
+        if held:
+            lock.release()
+
+
 class StateWriter:
     def __init__(
         self,
@@ -2390,6 +2414,10 @@ class StateWriter:
         self.summary: dict[str, int] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Snapshot and write in one turn, so an older state never lands over a newer.
+        self._write_lock = threading.Lock()
+        self._index_thread: threading.Thread | None = None
+        self._index_due = 0.0  # time.monotonic() of the next background index refresh
         self.artifact = artifact or ArtifactConfig(
             enabled=False,
             out_template=str(state_dir / "artifacts" / "{run_id}.html"),
@@ -2430,20 +2458,27 @@ class StateWriter:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
-        self.flush()
+        try:
+            self.flush()
+        finally:
+            # Only here, once the writer thread is done with the run's state file,
+            # and even if that last write failed: finish() left the file finished.
+            self._write_final_index()
 
     def flush(self) -> dict[str, Any]:
+        with interruptible(self._write_lock):
+            return self._flush()
+
+    def _flush(self) -> dict[str, Any]:
         state = self.snapshot()
-        # atomic_write_json, not a fixed "<name>.json.tmp": the background
-        # writer thread and an explicit flush (a signal handler, set_port)
-        # can overlap. With one shared temp name, the first os.replace wins
-        # and the second raises FileNotFoundError on a temp file that no
-        # longer exists — which surfaced as a ~30% flake in the shutdown
-        # tests. mkstemp gives each writer its own file; last replace wins.
+        # atomic_write_json, not a fixed "<name>.json.tmp": two writers sharing one
+        # temp name made the second os.replace raise FileNotFoundError. mkstemp
+        # gives each write its own file; _write_lock keeps this process's writes
+        # in turn.
         atomic_write_json(self.path, state)
         if self.artifact.enabled:
             self._write_status_artifact_safe(state)
-            self._write_index_safe()
+            self._refresh_index_in_background()
             self._write_library_live_safe(state)
         return state
 
@@ -2593,13 +2628,14 @@ class StateWriter:
             )
             atomic_write_text(self.report_path, report_html)
             atomic_write_text(self.version_path, version_html)
-            self.report_written = True
             self._append_library_version_safe(state)
             # Re-flush the plain state JSON so report_ready/report_path are accurate for
             # anything (Ringside) polling the state file right after the run ends.
             state = dict(state)
             state["report_ready"] = True
-            atomic_write_json(self.path, state)
+            with interruptible(self._write_lock):
+                self.report_written = True
+                atomic_write_json(self.path, state)
         except Exception as exc:
             print(f"artifact render error (final report, non-fatal): {exc}", file=sys.stderr)
 
@@ -2661,13 +2697,59 @@ class StateWriter:
         except Exception as exc:
             print(f"artifact library reconcile error (non-fatal): {exc}", file=sys.stderr)
 
-    def _write_index_safe(self) -> None:
+    def _write_index_safe(self, entries: list[dict[str, Any]] | None = None) -> bool:
+        """Write the index, of entries if given; False if that failed."""
         try:
-            entries = scan_run_states(self.state_dir)
+            if entries is None:
+                entries = scan_run_states(self.state_dir)
             html = self.artifact_renderer.render_artifact_index_html(entries)
             atomic_write_text(self.artifact.index_out, html)
+            return True
         except Exception as exc:
             print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
+            return False
+
+    def _refresh_index_in_background(self) -> None:
+        # The index reads every run under state_dir, so nothing that writes this
+        # run's own state waits for it.
+        if self.finished or self._stop.is_set() or time.monotonic() < self._index_due:
+            return
+        if self._index_thread and self._index_thread.is_alive():
+            return
+        self._index_thread = threading.Thread(target=self._index_once, name="ringer-run-index", daemon=True)
+        self._index_thread.start()
+
+    def _index_once(self) -> None:
+        with _INDEX_LOCK:
+            # This thread's CPU time, so neither waiting for the disk nor a busy
+            # machine lengthens the pause.
+            began = time.thread_time()
+            # Once the run is ending, stop() writes the index itself;
+            # a write begun here could be cut off by the process exiting.
+            if not (self.finished or self._stop.is_set()):
+                self._write_index_safe()
+            cost = time.thread_time() - began
+        pause = max(INDEX_REFRESH_S, cost * (1 / INDEX_CPU_SHARE - 1))
+        self._index_due = time.monotonic() + pause
+
+    def _write_final_index(self) -> None:
+        if not self.artifact.enabled:
+            return
+        with interruptible(_INDEX_LOCK):
+            # Another process ending now can write an index it scanned before this
+            # run finished; this one can do the same to it. So look again after
+            # writing: the last of the two to write then sees the other's end.
+            written = None
+            for _ in range(FINAL_INDEX_WRITES):
+                try:
+                    latest = scan_run_states(self.state_dir)
+                except Exception as exc:
+                    print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
+                    continue
+                if written is not None and settled_index_rows(latest) == settled_index_rows(written):
+                    break
+                if self._write_index_safe(latest):
+                    written = latest
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
@@ -3705,6 +3787,24 @@ def reconcile_artifact_library_dead_runs(state_dir: Path) -> None:
             write_artifact_library(state_dir, library)
 
 
+# What the index needs from each run file already read, so that an unchanged one is
+# not read again: {runs_dir: {path: (file signature, fields)}}. In memory only.
+_RUN_INDEX_CACHE: dict[Path, dict[Path, tuple[tuple[int, int, int], dict[str, Any]]]] = {}
+_RUN_INDEX_FIELDS = (
+    "run_id", "run_name", "identity", "state", "finished", "pass", "fail", "elapsed_s",
+    "started_at", "artifact_path", "report_path", "report_ready",
+    "pid", "pid_start", "pid_boot",  # for mark_if_dead, asked again on every scan
+)
+
+
+def settled_index_rows(entries: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """What the index shows, apart from how far each live run has got."""
+    return sorted(
+        (str(entry["run_id"]), "live" if entry["state"] == "live" else repr({**entry, "mtime": None}))
+        for entry in entries
+    )
+
+
 def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
     """Best-effort scan of every run state file, for the multi-run index artifact."""
     runs_dir = state_dir / "runs"
@@ -3713,15 +3813,25 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
         paths = list(runs_dir.glob("*.json"))
     except OSError:
         return entries
+    cached = _RUN_INDEX_CACHE.get(runs_dir, {})
+    current: dict[Path, tuple[tuple[int, int, int], dict[str, Any]]] = {}
     for path in paths:
         try:
             seen = path.stat()  # before the read, for mark_if_dead
-            data = json.loads(path.read_text(encoding="utf-8"))
+            # The inode too: a coarse clock can leave a rewrite its size and time.
+            signature = (seen.st_mtime_ns, seen.st_size, seen.st_ino)
+            hit = cached.get(path)
+            if hit and hit[0] == signature:
+                fields = hit[1]
+            else:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                fields = {key: data[key] for key in _RUN_INDEX_FIELDS if key in data}
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
-        if not isinstance(data, dict):
-            continue
-        data = mark_if_dead(path, data, seen)
+        current[path] = (signature, fields)
+        data = mark_if_dead(path, dict(fields), seen)  # a copy: "died" is not cached
         entries.append(
             {
                 "run_id": data.get("run_id", path.stem),
@@ -3738,6 +3848,7 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
                 "mtime": seen.st_mtime,
             }
         )
+    _RUN_INDEX_CACHE[runs_dir] = current  # deleted files drop out
     entries.sort(key=lambda item: item["mtime"], reverse=True)
     return entries
 
@@ -4378,6 +4489,7 @@ class ArtifactRenderer:
     def __init__(self, artifact_path: Path) -> None:
         self.artifact_dir = artifact_path.parent
         self._wrapper_cache: dict[tuple[Path, Path], tuple[int, int]] = {}
+        self._index_rows: dict[str, str] = {}
         self._last_task_status: dict[str, str] = {}
         self._last_run_state: str | None = None
         self._seen_transition_keys: set[tuple[str, str]] = set()
@@ -4390,7 +4502,9 @@ class ArtifactRenderer:
         return render_final_report_html(state, renderer=self, force_wrappers=True, page_path=page_path)
 
     def render_artifact_index_html(self, entries: list[dict[str, Any]]) -> str:
-        return render_artifact_index_html(entries, renderer=self, force_wrappers=False)
+        return render_artifact_index_html(
+            entries, renderer=self, force_wrappers=False, row_cache=self._index_rows
+        )
 
     def transition_feed(self, state: dict[str, Any], *, limit: int | None = None) -> list[dict[str, str]]:
         self.record_transitions(state)
@@ -5226,43 +5340,36 @@ def render_task_links(
     return " &middot; ".join(links) if links else '<span class="muted">—</span>'
 
 
-def render_artifact_index_html(
-    entries: list[dict[str, Any]],
-    renderer: ArtifactRenderer | None = None,
-    *,
-    force_wrappers: bool = False,
+def artifact_index_row(
+    entry: dict[str, Any], renderer: ArtifactRenderer | None, force_wrappers: bool
 ) -> str:
-    """Multi-run index: one pane of glass across every run under this state_dir."""
-    rows = []
-    for entry in entries:
-        state_label = str(entry.get("state", "live"))
-        fail_n = entry.get("fail", 0) or 0
-        color = status_color(state_label if state_label in STATUS_COLORS else ("fail" if fail_n else "pass"))
-        run_name = html_escape(str(entry.get("run_name", "ringer")))
-        identity = html_escape(str(entry.get("identity", "unknown")))
-        elapsed = fmt_duration(entry.get("elapsed_s"))
-        pass_n = entry.get("pass", 0)
-        links: list[str] = []
-        artifact_path = entry.get("artifact_path")
-        if artifact_path:
-            links.append(f'<a href="{html_escape(file_href(Path(str(artifact_path))))}">live</a>')
-        if entry.get("report_ready") and entry.get("report_path"):
-            report_path = Path(str(entry["report_path"]))
-            href = (
-                renderer.link_for_source(
-                    report_path,
-                    run_id=str(entry.get("run_id") or "run"),
-                    run_name=str(entry.get("run_name") or "ringer"),
-                    task_key="run",
-                    force=force_wrappers,
-                )
-                if renderer
-                else file_href(report_path)
+    state_label = str(entry.get("state", "live"))
+    fail_n = entry.get("fail", 0) or 0
+    color = status_color(state_label if state_label in STATUS_COLORS else ("fail" if fail_n else "pass"))
+    run_name = html_escape(str(entry.get("run_name", "ringer")))
+    identity = html_escape(str(entry.get("identity", "unknown")))
+    elapsed = fmt_duration(entry.get("elapsed_s"))
+    pass_n = entry.get("pass", 0)
+    links: list[str] = []
+    artifact_path = entry.get("artifact_path")
+    if artifact_path:
+        links.append(f'<a href="{html_escape(file_href(Path(str(artifact_path))))}">live</a>')
+    if entry.get("report_ready") and entry.get("report_path"):
+        report_path = Path(str(entry["report_path"]))
+        href = (
+            renderer.link_for_source(
+                report_path,
+                run_id=str(entry.get("run_id") or "run"),
+                run_name=str(entry.get("run_name") or "ringer"),
+                task_key="run",
+                force=force_wrappers,
             )
-            links.append(f'<a href="{html_escape(href)}">report</a>')
-        links_html = " &middot; ".join(links) if links else '<span class="muted">—</span>'
-        rows.append(
-            f"""<tr>
+            if renderer
+            else file_href(report_path)
+        )
+        links.append(f'<a href="{html_escape(href)}">report</a>')
+    links_html = " &middot; ".join(links) if links else '<span class="muted">—</span>'
+    return f"""<tr>
           <td><span class="chip" style="background:{color}">{html_escape(state_label)}</span></td>
           <td class="mono">{run_name}</td>
           <td class="mono">{identity}</td>
@@ -5270,7 +5377,36 @@ def render_artifact_index_html(
           <td class="mono">{elapsed}</td>
           <td class="mono">{links_html}</td>
         </tr>"""
-        )
+
+
+def render_artifact_index_html(
+    entries: list[dict[str, Any]],
+    renderer: ArtifactRenderer | None = None,
+    *,
+    force_wrappers: bool = False,
+    row_cache: dict[str, str] | None = None,
+) -> str:
+    """Multi-run index: one pane of glass across every run under this state_dir.
+
+    row_cache keeps rows between calls: resolving a row's links is what costs."""
+    rows = []
+    kept: dict[str, str] = {}
+    for entry in entries:
+        key = None
+        report = entry.get("report_ready") and entry.get("report_path")
+        # The link to a report that is not HTML follows whether the file is there,
+        # and its wrapper page follows the file: worked out every time.
+        if row_cache is not None and not (report and not is_html_artifact(Path(str(report)))):
+            key = repr({**entry, "mtime": None})  # everything a row shows
+        row = row_cache.get(key) if key else None
+        if row is None:
+            row = artifact_index_row(entry, renderer, force_wrappers)
+        if key:
+            kept[key] = row
+        rows.append(row)
+    if row_cache is not None:  # rows of deleted or changed runs drop out
+        row_cache.clear()
+        row_cache.update(kept)
     body = "".join(rows) if rows else '<tr><td colspan="6" class="muted">no runs recorded yet</td></tr>'
     return f"""<!doctype html>
 <html lang="en">
@@ -6048,20 +6184,26 @@ def read_open_engine_lane_status() -> dict[str, Any]:
 
 def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, Any]]:
     runs_dir = state_dir / "runs"
-    try:
-        paths = [path for path in runs_dir.glob("*.json") if path.is_file()]
-    except OSError:
-        return []
 
-    def path_mtime(path: Path) -> float:
+    def entry_mtime(entry: os.DirEntry[str]) -> float:
         try:
-            return path.stat().st_mtime
+            return entry.stat().st_mtime
         except OSError:
             return 0.0
 
-    paths.sort(key=path_mtime, reverse=True)
+    # The directory listing's own stat (free on Windows) picks the newest files.
+    try:
+        with os.scandir(runs_dir) as found:
+            listed = [
+                (entry_mtime(entry), runs_dir / entry.name)
+                for entry in found
+                if os.path.normcase(entry.name).endswith(".json") and entry.is_file()
+            ]
+    except OSError:
+        return []
+    listed.sort(key=lambda item: item[0], reverse=True)
     runs: list[dict[str, Any]] = []
-    for path in paths[:limit]:
+    for _mtime, path in listed[:limit]:
         try:
             seen = path.stat()  # before the read, for mark_if_dead
         except OSError:
@@ -10085,9 +10227,11 @@ class RingerRunner:
             final_state = True
             raise
         finally:
-            if final_state:
-                self.state_writer.finish()
-            self.state_writer.stop()
+            try:
+                if final_state:
+                    self.state_writer.finish()
+            finally:
+                self.state_writer.stop()
             if self.dashboard is not None:
                 self.dashboard.stop()
             self.logger.close()

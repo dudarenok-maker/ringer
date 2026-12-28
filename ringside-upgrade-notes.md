@@ -72,8 +72,12 @@ File: `~/fleet/swarm-ringside-upgrades/ringer.py`
   Reporter failures never gate run exit code (matches the plan's "pretty report failing
   shouldn't mark a green run red" rule).
 - Multi-run index: `render_artifact_index_html()` + best-effort write of
-  `~/.ringer/artifacts/index.html` on every flush, scanning `state_dir/runs/*.json` — gives one
+  `~/.ringer/artifacts/index.html`, scanning `state_dir/runs/*.json` — gives one
   pane of glass across concurrent runs (tonight's exact scenario: 2 concurrent swarms).
+  It is refreshed about every 5s on its own thread (and once more when the run ends), so
+  a large runs folder never delays the run or its state file; unchanged run files are
+  read once per process and their rows reused. A costly refresh is followed by a longer
+  pause, so it averages at most about a tenth of a core.
 - New CLI flag `--no-artifact` (both `run` and `demo`), symmetric with `--no-dashboard`.
 
 ## Scope update (mid-task, from Jon via coordinator)
