@@ -751,6 +751,7 @@
     const ACTION_TIMEOUT_MS = 30000;
     const STATE_RETRY_MS = 60000;
     const BUSY_RETRY_MS = 2000;
+    const WAITING = "applies at the next check";
     const PARK_WORDS = {
       credit: "out of credit",
       overload: "overloaded",
@@ -877,7 +878,8 @@
         ? `stale - last updated ${Math.round(age / 60000)}m ago`
         : null;
     }
-    function queuePausedBanner(qp) {
+    // hasButton: Resume queue is on screen, so the command is not named.
+    function queuePausedBanner(qp, hasButton = false) {
       if (!qp || typeof qp !== "object") return "";
       const pausedMs = Date.parse(
         typeof qp.paused_at === "string" ? qp.paused_at : "",
@@ -892,7 +894,7 @@
       const warn =
         qp.corrupt === true ||
         (Number.isFinite(age) && age >= QUEUE_PAUSED_WARN_MINUTES);
-      let text = "Queue paused · flag unreadable · oe resume clears it";
+      let text = `Queue paused · flag unreadable${hasButton ? "" : " · oe resume clears it"}`;
       if (qp.corrupt !== true) {
         const since = Number.isFinite(pausedMs)
           ? localStamp(new Date(pausedMs))
@@ -901,17 +903,16 @@
           typeof qp.reason === "string" && qp.reason.trim()
             ? qp.reason.trim()
             : "no reason given";
-        text = `Queue paused · since ${since} · ${reason} · oe resume to restart`;
+        text = `Queue paused · since ${since} · ${reason}${hasButton ? "" : " · oe resume to restart"}`;
       }
       return `<div class="queue-paused-banner${warn ? " queue-paused-warn" : ""}" role="status">${esc(text)}</div>`;
     }
 
     // Empty once the scheduler uses what was asked for.
     function appliedNote(asked, applied, tick, now) {
-      const waiting = "applies at the next check";
-      if (!applied) return waiting;
+      if (!applied) return WAITING;
       const matches = applied.value === asked;
-      if (!tick?.running) return matches ? "" : waiting;
+      if (!tick?.running) return matches ? "" : WAITING;
       const started = Date.parse(tick.started);
       const sameTick =
         applied.pid === tick.pid &&
@@ -919,13 +920,13 @@
       if (sameTick) {
         if (matches) return "";
         return typeof asked === "number" && typeof applied.value === "number"
-          ? `asked ${asked}, using ${applied.value}`
-          : waiting;
+          ? `${asked} from the next check (now ${applied.value})`
+          : WAITING;
       }
       // Another process is running now: the file's values are not its values.
       return now - started > OLD_CODE_AFTER_MS
         ? "the running check is on older code"
-        : waiting;
+        : WAITING;
     }
 
     const objects = (list) =>
@@ -1060,11 +1061,15 @@
       const end = endOf(park);
       return `${what}${end ? ` until ${localStamp(end)}` : ""}${via ? ` (shared with ${via})` : ""}${park.reason ? `: ${park.reason}` : ""}`;
     }
+    const activity = (row) =>
+      row?.active ??
+      (row?.state === "running" || row?.state === "stuck" ? row.state : null);
+    // Open Engine can still list a lane it no longer has, with no limit.
+    const gone = (lane) =>
+      lane.max === null && !lane.pause && !activity(lane.row);
     function laneRow(lane, m) {
       const { name, row, pause, park } = lane;
-      const active =
-        row?.active ??
-        (row?.state === "running" || row?.state === "stuck" ? row.state : null);
+      const active = activity(row);
       const tickets = (Array.isArray(row?.tickets) ? row.tickets : [])
         .filter(Number.isInteger)
         .map(ticketNumber)
@@ -1112,42 +1117,43 @@
                 : "unknown";
       let limit = "";
       let button = "";
-      const notes = [];
+      let limitNote = "";
+      let pauseNote = "";
       if (Number.isFinite(lane.max)) limit = `max ${lane.max}`;
       if (laneControls() && name) {
         if (lane.info && !lane.info.fixed && Number.isFinite(lane.max)) {
           limit = `<label>max ${picker(name, lane.max, lane.info.default, `Limit for ${name}`)}</label>`;
-          notes.push(
-            appliedNote(
-              lane.max,
-              m.applied && {
-                ...m.applied,
-                value: m.applied.lanes?.[name],
-              },
-              m.tick,
-              Date.now(),
-            ),
+          limitNote = appliedNote(
+            lane.max,
+            m.applied && { ...m.applied, value: m.applied.lanes?.[name] },
+            m.tick,
+            Date.now(),
           );
         }
         const paused =
           Array.isArray(m.applied?.paused) && m.applied.paused.includes(name);
         if (pause || paused)
-          notes.push(
-            appliedNote(
-              Boolean(pause),
-              m.applied && { ...m.applied, value: paused },
-              m.tick,
-              Date.now(),
-            ),
+          pauseNote = appliedNote(
+            Boolean(pause),
+            m.applied && { ...m.applied, value: paused },
+            m.tick,
+            Date.now(),
           );
-        button = control(
+        // A lane with no limit is gone: only a pause of yours can be lifted.
+        if (lane.max !== null || pause)
+          button = control(
           pause ? "resume" : "pause",
           `oe:pause:${name}`,
           pause ? "Resume" : "Pause",
           ` data-lane="${esc(name)}" aria-label="${pause ? "Resume" : "Pause"} ${esc(name)}"`,
         );
       }
-      const said = [...new Set(notes)].map(noteLine).join("");
+      // Both waiting reads as one line.
+      if (pauseNote === WAITING && limitNote && limitNote !== WAITING) {
+        limitNote = `${WAITING} (now max ${m.applied.lanes[name]})`;
+        pauseNote = "";
+      }
+      const said = [...new Set([limitNote, pauseNote])].map(noteLine).join("");
       return `<li class="oe-lane state-${tone}"><span class="lane-engine">${esc(name || "?")}</span><div class="oe-doing">${lines.map((line) => `<p class="lane-detail">${line}</p>`).join("")}</div><span class="oe-limit">${limit}</span><span class="oe-action">${button}</span>${said}${actionNote(`oe:max:${name}`)}${actionNote(`oe:pause:${name}`)}</li>`;
     }
     // Why the scheduler is holding new work back, or "".
@@ -1237,7 +1243,7 @@
         (framed()
           ? '<p class="oe-warn">Open Ringside in its own tab to use the controls</p>'
           : "") +
-        queuePausedBanner(m.queue) +
+        queuePausedBanner(m.queue, queueControls()) +
         queueBar(m) +
         (hold
           ? `<p class="oe-warn">Open Engine is holding new work: ${esc(hold)}</p>`
@@ -1245,10 +1251,13 @@
         resetNote +
         m.errors.map(errorLine).join("") +
         (m.autoCloud === false
-          ? '<p class="oe-warn">auto-* tickets have nowhere to go</p>'
+          ? '<p class="oe-warn">auto-* tickets wait: no cloud lane is free to take them</p>'
           : "") +
         (missing ? `<p class="oe-warn">${esc(missing)}</p>` : "") +
-        `<ul class="oe-lanes">${m.lanes.map((lane) => laneRow(lane, m)).join("")}</ul>` +
+        `<ul class="oe-lanes">${m.lanes
+          .filter((lane) => !gone(lane))
+          .map((lane) => laneRow(lane, m))
+          .join("")}</ul>` +
         (stale ? `<span class="lanes-stale-note">${esc(stale)}</span>` : "")
       );
     }
@@ -1340,7 +1349,10 @@
     function readStateIfNeeded(polled = false) {
       if (busy || reading || !offered("oe_queue")) return;
       const rows = objects(snapshot.lanes).length;
-      if (confirmed && !unsure && !(polled && !rows)) return;
+      // With no snapshot the answer is all there is: ask again once a minute.
+      const due =
+        polled && !rows && Date.now() - confirmed?.at >= STATE_RETRY_MS;
+      if (confirmed && !unsure && !due) return;
       if (rows && !laneControls()) return;
       if (Date.now() - readFailedAt < STATE_RETRY_MS) return;
       reading = true;

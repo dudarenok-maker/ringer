@@ -1484,7 +1484,7 @@ function controlsFixture(change = () => {}) {
     paused: Boolean(queue),
     reason: queue?.reason || "",
     at: queue?.paused_at || null,
-    corrupt: false,
+    corrupt: Boolean(queue?.corrupt),
   };
   state.total.max = lanes.total_max;
   state.errors = lanes.controls_error;
@@ -1570,8 +1570,8 @@ async function controlRows() {
   assert.doesNotMatch(lane("cline-qwen-local"), /<select/);
   assert.match(lane("cline-qwen-local"), /max 1/);
   assert.match(lane("cline-qwen-local"), />Pause<\/button>/);
-  assert.doesNotMatch(html(), /asked |next check|older code|\bpark/i);
-  assert.doesNotMatch(html(), /nowhere to go|its own tab/);
+  assert.doesNotMatch(html(), /next check|older code|\bpark/i);
+  assert.doesNotMatch(html(), /auto-\* tickets|its own tab/);
   // The one state read tells which lanes are fixed; polls start no processes.
   await page.poll();
   await page.poll();
@@ -1590,7 +1590,10 @@ async function controlRows() {
   assert.match(busy.lane("claude"), />paused by you</);
   assert.match(busy.lane("claude-opus"), /^state-handoff"/);
   assert.match(busy.lane("claude-opus"), />handed off its last 3 runs</);
-  assert.match(busy.html(), /auto-\* tickets have nowhere to go/);
+  assert.match(
+    busy.html(),
+    />auto-\* tickets wait: no cloud lane is free to take them</,
+  );
 }
 
 async function controlActions() {
@@ -1714,7 +1717,7 @@ async function controlFeedback() {
   assert.match(done.lane("claude"), /paused - finishing/);
   assert.match(done.lane("claude"), />paused by you: tea</);
   assert.match(done.lane("claude"), />claude paused</);
-  assert.match(done.lane("claude"), /asked 3, using 4/);
+  assert.match(done.lane("claude"), />applies at the next check \(now max 4\)</);
   // A snapshot written since then wins, so a change made elsewhere shows.
   done.lanes.generated_utc = new Date(Date.now() + 1000).toISOString();
   await done.poll();
@@ -1830,7 +1833,7 @@ async function appliedNotes() {
     more?.(fixture);
   };
   assert.equal(await noteFor(), "");
-  assert.equal(await noteFor(asked()), "asked 3, using 4");
+  assert.equal(await noteFor(asked()), "3 from the next check (now 4)");
   for (const change of [
     ({ lanes }) => (lanes.controls_applied = null),
     ({ tick }) => (tick.running = false),
@@ -1856,7 +1859,7 @@ async function appliedNotes() {
         ).toISOString();
       }),
     ),
-    "asked 3, using 4",
+    "3 from the next check (now 4)",
   );
   // A pause the scheduler has not read yet says so too.
   const pausing = await noteFor(({ lanes }) => {
@@ -1864,7 +1867,16 @@ async function appliedNotes() {
   });
   assert.equal(pausing, "applies at the next check");
   const total = await controlsPage(({ lanes }) => (lanes.total_max = 3));
-  assert.match(total.html(), /asked 3, using 6/);
+  assert.match(total.html(), />3 from the next check \(now 6\)</);
+  // A limit and a pause waiting on one lane read as one line.
+  const both = await controlsPage(
+    asked(({ lanes }) => {
+      lanes.lanes[0].operator_pause = { reason: "r", by: "mike", at: ago(0) };
+    }),
+  );
+  same(both.lane("claude").match(/<p class="oe-note">[^<]*/g), [
+    '<p class="oe-note">applies at the next check (now max 4)',
+  ]);
 }
 
 async function controlAvailability() {
@@ -1907,8 +1919,7 @@ async function controlAvailability() {
       payload["/api/lanes"] = missing;
     });
     await bare.poll();
-    // Read again at each poll: nothing else says what changed.
-    assert.equal(bare.stateReads(), 2);
+    assert.equal(bare.stateReads(), 1);
     assert.match(bare.lane("cline-glm"), />Resume<\/button>/);
     assert.match(bare.html(), /Queue: <strong>running<\/strong>/);
     assert.match(bare.html(), /No status snapshot/);
@@ -2076,7 +2087,17 @@ async function pickerKeys() {
 }
 
 async function lostSnapshot() {
-  const page = await controlsPage();
+  let skew = 0;
+  class Clock extends Date {
+    static now() {
+      return Date.now() + skew;
+    }
+  }
+  const page = await controlsPage(() => {}, { Date: Clock });
+  const minutePoll = async () => {
+    skew += 60000;
+    await page.poll();
+  };
   const answer = (queue) => {
     const state = structuredClone(page.state);
     state.queue = queue;
@@ -2085,10 +2106,15 @@ async function lostSnapshot() {
   const word = () => page.html().match(/Queue: <strong>([^<]*)</)[1];
   page.payload["/api/lanes"] = { generated_utc: null, lanes: [] };
   page.payload["/api/oe/state"] = answer({ paused: true, reason: "cli" });
-  await page.poll();
+  await minutePoll();
   assert.equal(word(), "paused");
   page.payload["/api/oe/state"] = answer({ paused: false });
+  // Each read starts a process: one that worked is good for a minute.
+  const count = page.stateReads();
   await page.poll();
+  await page.poll();
+  assert.equal(page.stateReads(), count);
+  await minutePoll();
   assert.equal(word(), "running");
   // A failed read is not repeated at every poll, and is owned up to.
   page.payload["/api/oe/state"] = {
@@ -2096,7 +2122,7 @@ async function lostSnapshot() {
     ok: false,
     error: { code: "internal", message: "went <away>" },
   };
-  await page.poll();
+  await minutePoll();
   const reads = page.stateReads();
   await page.poll();
   await page.poll();
@@ -2199,6 +2225,54 @@ async function schedulerState() {
 
   const odd = await controlsPage(({ applied }) => (applied.paused = {}));
   assert.equal((odd.html().match(/<li class="oe-lane /g) || []).length, 5);
+}
+
+// Open Engine can drop a lane and still list it, with no limit.
+async function droppedLanes() {
+  const pause = { reason: "", by: "mike", at: ago(1) };
+  const page = await controlsPage(({ lanes, state }) => {
+    for (const [name, extra] of [
+      ["gone-idle", {}],
+      ["gone-parked", { state: "paused", park_kind: "retired" }],
+      ["gone-busy", { state: "running", active: "running" }],
+      ["gone-paused", { state: "paused", operator_pause: pause }],
+    ]) {
+      lanes.lanes.push({
+        engine: name,
+        state: "idle",
+        active: null,
+        tickets: [],
+        max: null,
+        operator_pause: null,
+        park_kind: null,
+        ...extra,
+      });
+      state.lanes.push({ lane: name, max: null, pause: null, park: null });
+    }
+  });
+  assert.doesNotMatch(page.html(), /gone-idle|gone-parked/);
+  same(controlTags(page.lane("gone-busy")), []);
+  assert.match(page.lane("gone-busy"), /running /);
+  assert.equal(controlTags(page.lane("gone-paused")).length, 1);
+  assert.match(page.lane("gone-paused"), />Resume<\/button>/);
+}
+
+// The banner names the command only where there is no button for it.
+async function queueBanner() {
+  const banner = (html) =>
+    html.match(/class="queue-paused-banner[^>]*>([^<]*)</)[1];
+  for (const [queue, ends] of [
+    [{ paused_at: ago(1), reason: "tea" }, / · tea$/],
+    [{ corrupt: true }, /flag unreadable$/],
+  ]) {
+    const paused = (fixture) => (fixture.lanes.queue_paused = queue);
+    const own = await controlsPage(paused);
+    assert.match(banner(own.html()), ends);
+    const framed = await controlsPage(paused, {
+      window: { top: {}, self: {}, location: {} },
+    });
+    assert.match(banner(framed.html()), /oe resume/);
+  }
 }
 
 async function lostAnswers() {
@@ -2328,6 +2402,8 @@ async function resetsAndNotes() {
   await controlErrors();
   await pickerKeys();
   await lostSnapshot();
+  await droppedLanes();
+  await queueBanner();
   await automaticParks();
   await schedulerState();
   await lostAnswers();

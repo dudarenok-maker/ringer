@@ -1056,7 +1056,7 @@ dialog p {
 }
 .oe-lane {
   display: grid;
-  grid-template-columns: 160px minmax(0, 1fr) 110px 96px;
+  grid-template-columns: 160px minmax(0, 1fr) minmax(150px, max-content) 96px;
   align-items: center;
   gap: 4px 12px;
   padding: 8px 0;
@@ -1079,7 +1079,7 @@ dialog p {
   padding: 8px;
 }
 .oe-note {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   color: var(--amber);
   font-size: 12px;
   overflow-wrap: anywhere;
@@ -1112,6 +1112,9 @@ dialog p {
   }
   .oe-lane .oe-action {
     grid-area: action;
+  }
+  .oe-note {
+    grid-column: 1 / -1;
   }
 }
 @media (pointer: coarse) {

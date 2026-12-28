@@ -1456,7 +1456,10 @@ class LanesPanelBrowserBehaviorTests(unittest.TestCase):
         process.exit(0);
         """
         result = subprocess.run(
-            [self.node, "--input-type=module", "-e", script],
+            [self.node, "--input-type=module"],
+            # On stdin: the function is too long for a Windows command line.
+            input=script,
+            encoding="utf-8",
             capture_output=True,
             text=True,
             timeout=15,

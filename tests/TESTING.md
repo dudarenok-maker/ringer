@@ -117,7 +117,7 @@ Verification steps, at 1440 px, then 700 px and 400 px wide, on
 3. Pause a lane with no reason and resume it: no question. Again with a reason
    such as `<img src=x>`: it shows as text, and Resume asks first.
 4. Set the total and one lane's limit, then **Reset**. Each control is disabled
-   while it is saved and shows `applies at the next check`. Local lanes have no
+   while it is saved; until the scheduler uses the number it says so. Local lanes have no
    picker.
 5. Keyboard only: Tab reaches every control with a visible outline, Enter opens
    and confirms the dialog, and focus returns to the same control afterwards.
