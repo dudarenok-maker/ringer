@@ -1021,7 +1021,8 @@ dialog p {
 .state-running .lane-detail {
   color: var(--blue);
 }
-.state-paused .lane-detail {
+.state-paused .lane-detail,
+.state-handoff .lane-detail {
   color: var(--amber);
 }
 .state-failing .lane-detail,
@@ -1095,4 +1096,11 @@ dialog p {
 .health-row-flagged {
   color: var(--red);
   font-weight: 600;
+}
+.health-row-handoff {
+  color: var(--amber);
+  font-weight: 600;
+}
+.health-error {
+  color: var(--red);
 }

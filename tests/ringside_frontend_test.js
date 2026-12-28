@@ -8,7 +8,7 @@ const source = fs.readFileSync(
   "utf8",
 );
 
-function environment(payload, native = false) {
+function environment(payload, native = false, globals = {}) {
   class Element {
     constructor() {
       this.innerHTML = "";
@@ -20,7 +20,14 @@ function environment(payload, native = false) {
       this.clientHeight = 0;
       this.events = {};
       this.attrs = {};
-      this.classList = { toggle() {} };
+      const classes = new Set();
+      this.classList = {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        contains: (n) => classes.has(n),
+        toggle() {},
+      };
+      this.parts = {};
     }
     contains() {
       return false;
@@ -28,8 +35,10 @@ function environment(payload, native = false) {
     querySelectorAll() {
       return [];
     }
-    querySelector() {
-      return this.children?.[0] || null;
+    // A frame exists only once one was put there; other parts are markup.
+    querySelector(selector) {
+      if (selector === "iframe") return this.children?.[0] || null;
+      return (this.parts[selector] ||= new Element());
     }
     addEventListener(name, fn) {
       this.events[name] = fn;
@@ -54,6 +63,9 @@ function environment(payload, native = false) {
     focus() {}
     showModal() {
       this.open = true;
+    }
+    close() {
+      this.open = false;
     }
     click() {
       this.onclick?.();
@@ -138,6 +150,7 @@ function environment(payload, native = false) {
       Date,
       Map,
       Set,
+      ...globals,
     },
     { timeout: 1000 },
   );
@@ -1070,6 +1083,174 @@ function stylesheet() {
   );
   assert.match(narrow, /\.step-row \.step-state \{\s*grid-column: 3;\s*\}/);
 }
+// The Open Engine health window: the doctor's errors and its engine ratings.
+async function healthPanel() {
+  const engine = (name, extra) => ({
+    engine: name,
+    rate: 40,
+    ok: 2,
+    recent: 5,
+    span_hrs: 6,
+    advice: `advice for ${name}`,
+    ...extra,
+  });
+  const rows = (env) =>
+    env
+      .el("health-engines-table")
+      .querySelector("tbody")
+      .innerHTML.split("</tr>")
+      .filter(Boolean);
+  const findings = (env) =>
+    env.el("health-table").querySelector("tbody").innerHTML;
+  const badge = (env) => env.el("health-badge");
+  const open = async (health) => {
+    const env = environment({ ...data, "/api/oe-health": health });
+    await settle();
+    env.el("health-check-btn").events.click();
+    await settle();
+    return env;
+  };
+
+  const rated = await open({
+    tickets: [
+      {
+        number: 7,
+        severity: "high",
+        kind: "stuck",
+        evidence: "seen",
+        fix: "do",
+      },
+    ],
+    errors: [{ kind: "config", issue: null, reason: "lane table <b>x</b>" }],
+    partial: true,
+    engines: [
+      engine("fine", { flagged: false, flag_kind: null }),
+      engine("passer", { flagged: true, flag_kind: "handoff" }),
+      engine("broken", { flagged: true, flag_kind: "failing" }),
+      engine("older", { flagged: true }),
+    ],
+  });
+  const html = findings(rated);
+  assert.match(html, /lane table &lt;b&gt;x&lt;\/b&gt;/);
+  assert.doesNotMatch(html, /<b>/);
+  assert.ok(html.indexOf("lane table") < html.indexOf("#7"), "errors first");
+  const [broken, older, passer, fine] = rows(rated);
+  assert.match(broken, /health-row-flagged.*broken.*advice for broken/);
+  assert.match(older, /health-row-flagged.*older/);
+  assert.match(passer, /health-row-handoff.*passer.*handed off its last 3 runs/);
+  assert.doesNotMatch(passer, /health-row-flagged|advice for passer/);
+  assert.match(fine, /class="".*fine/);
+  // One ticket and two failing engines; the hand-off is not counted.
+  assert.equal(badge(rated).textContent, "3+");
+
+  // Errors and nothing else: unknown, even from a doctor that says no `partial`.
+  const failed = await open({
+    tickets: [],
+    engines: [],
+    errors: [{ kind: "ticket", issue: 12, reason: "lookup failed" }],
+  });
+  assert.equal(badge(failed).textContent, "?");
+  assert.ok(badge(failed).classList.contains("is-unknown"));
+  assert.match(findings(failed), /#12: lookup failed/);
+  assert.doesNotMatch(findings(failed), />no open findings</);
+
+  const handoffOnly = await open({
+    tickets: [],
+    errors: [],
+    engines: [engine("passer", { flagged: true, flag_kind: "handoff" })],
+  });
+  assert.ok(!badge(handoffOnly).classList.contains("is-visible"));
+  assert.match(findings(handoffOnly), />no open findings</);
+
+  // Everything the doctor sends is text, numbers included.
+  const marked = (name) => `<i>${name}</i>`;
+  const fields = (...names) =>
+    Object.fromEntries(names.map((name) => [name, marked(name)]));
+  const hostile = await open({
+    tickets: [fields("number", "severity", "kind", "evidence", "fix")],
+    errors: [fields("issue", "reason")],
+    engines: [fields("engine", "rate", "ok", "recent", "span_hrs", "advice")],
+  });
+  const shown =
+    findings(hostile) +
+    hostile.el("health-engines-table").querySelector("tbody").innerHTML;
+  assert.doesNotMatch(shown, /<i>/);
+  for (const name of [
+    "number severity kind evidence fix issue reason",
+    "engine rate ok recent span_hrs advice",
+  ]
+    .join(" ")
+    .split(" "))
+    assert.ok(shown.includes(`&lt;i&gt;${name}&lt;/i&gt;`), name);
+
+  // The browser notification follows the badge: hand-offs raise none.
+  const notes = [];
+  class Notification {
+    static permission = "granted";
+    constructor(title, options) {
+      notes.push(options.body);
+    }
+  }
+  const health = { tickets: [], errors: [], engines: [] };
+  const payload = { ...data, "/api/oe-health": health };
+  const env = environment(payload, false, { Notification });
+  await settle();
+  const poll = async (engines) => {
+    health.engines = engines;
+    env.timers.find((t) => t.ms === 300000).fn();
+    await settle();
+  };
+  await poll([engine("passer", { flagged: true, flag_kind: "handoff" })]);
+  assert.deepEqual(notes, []);
+  await poll([
+    engine("passer", { flagged: true, flag_kind: "handoff" }),
+    engine("broken", { flagged: true, flag_kind: "failing" }),
+  ]);
+  assert.deepEqual(notes, ["0 stuck ticket(s), 1 failing engine(s)"]);
+}
+// The lane strip: a lane that only handed off its last runs is amber.
+async function laneStrip() {
+  const lane = (engine, extra) => ({
+    engine,
+    state: "failing",
+    ok: 9,
+    recent: 11,
+    span_hours: 24,
+    ...extra,
+  });
+  const env = environment({
+    ...data,
+    "/api/lanes": {
+      lanes: [
+        lane("passer", { flag_kind: "handoff" }),
+        lane("broken", { flag_kind: "failing" }),
+        lane("older"),
+        lane("unflagged", { flag_kind: null }),
+        lane("odd", { flag_kind: '"><b>x</b>' }),
+        lane("busy", { state: "running", flag_kind: "handoff" }),
+      ],
+    },
+  });
+  await settle();
+  const html = env.el("lanes-panel").innerHTML;
+  const [passer, broken, older, unflagged, odd, busy] = html
+    .split('<span class="lane-chip ')
+    .slice(1);
+  assert.match(passer, /^state-handoff" title="state: handoff - 9\/11 /);
+  assert.match(passer, />handed off its last 3 runs</);
+  for (const red of [broken, older, unflagged, odd])
+    assert.match(red, /^state-failing".*>failing 9\/11</);
+  assert.match(busy, /^state-running"/);
+  assert.doesNotMatch(html, /<b>/);
+  const css = fs.readFileSync(
+    path.join(__dirname, "../dashboard/ringside.css"),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.state-handoff \.lane-detail\s*\{\s*color: var\(--amber\);/,
+  );
+}
 // The per-run dashboard's artifact frame: its own functions, a recording frame.
 function dashboardArtifactFrame() {
   const page = fs.readFileSync(
@@ -1136,6 +1317,8 @@ function dashboardArtifactFrame() {
 (async () => {
   dashboardArtifactFrame();
   stylesheet();
+  await healthPanel();
+  await laneStrip();
   const env = environment(data);
   await settle();
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);

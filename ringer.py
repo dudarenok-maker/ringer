@@ -42,7 +42,7 @@ from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 # ringer_pid.py and ringer_activity.py are sibling modules; -I, -P, PYTHONSAFEPATH and by-path loaders
 # do not put this file's directory on sys.path, so do it explicitly.
@@ -133,6 +133,10 @@ OPEN_ENGINE_LANE_STATUS_PATH = Path(
     os.environ.get(f"{ENV_VAR_PREFIX}_OPEN_ENGINE_LANE_STATUS")
     or (Path.home() / ".open-engine" / "lane-status.json")
 )
+# The Open Engine checkout whose doctor the health window runs, and the
+# repository it is asked about.
+OPEN_ENGINE_HOME = Path(os.environ.get(f"{ENV_VAR_PREFIX}_OPEN_ENGINE_HOME") or "C:/Claude/open-engine")
+OPEN_ENGINE_REPO = "dudarenok-maker/Castwright"
 MINIMAL_DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>ringer dashboard</title></head>
@@ -3710,15 +3714,13 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
         return entries
     for path in paths:
         try:
+            seen = path.stat()  # before the read, for mark_if_dead
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
         if not isinstance(data, dict):
             continue
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            mtime = 0.0
+        data = mark_if_dead(path, data, seen)
         entries.append(
             {
                 "run_id": data.get("run_id", path.stem),
@@ -3732,7 +3734,7 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
                 "artifact_path": data.get("artifact_path"),
                 "report_path": data.get("report_path"),
                 "report_ready": data.get("report_ready", False),
-                "mtime": mtime,
+                "mtime": seen.st_mtime,
             }
         )
     entries.sort(key=lambda item: item["mtime"], reverse=True)
@@ -5646,6 +5648,21 @@ def inject_models_tab_into_ringside_html(html: str) -> str:
 _OE_HEALTH_LOCK = threading.Lock()
 
 
+def open_engine_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for an Open Engine command.
+
+    A dashboard started from PowerShell 7 hands down a PSModulePath under which
+    Windows PowerShell cannot load its own modules, and one started inside a
+    lane hands down that lane's OE_* variables. Only OE_HOME is meant to pass."""
+    env = {}
+    for name, value in (os.environ if environ is None else environ).items():
+        upper = name.upper()
+        if upper == "PSMODULEPATH" or (upper.startswith("OE_") and upper != "OE_HOME"):
+            continue
+        env[name] = value
+    return env
+
+
 def read_open_engine_doctor_health(
     oe_home: Path,
     repo: str,
@@ -5669,6 +5686,7 @@ def read_open_engine_doctor_health(
             # returns normally with stdout=None and returncode=0, and a
             # successful run gets reported as "produced no parseable output".
             encoding="utf-8", errors="replace",
+            env=open_engine_env(),
         )
     except subprocess.TimeoutExpired:
         # subprocess.TimeoutExpired's own __str__ embeds the full argv,
@@ -5799,17 +5817,36 @@ def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, A
     paths.sort(key=path_mtime, reverse=True)
     runs: list[dict[str, Any]] = []
     for path in paths[:limit]:
+        try:
+            seen = path.stat()  # before the read, for mark_if_dead
+        except OSError:
+            continue
         data = read_json_object(path, {})
         if not data:
             continue
-        if run_is_dead(data, path_mtime(path)):
-            # It may have finished between the read and the check.
-            data = read_json_object(path, data)
-            if not data.get("finished"):
-                # Said in this answer only; the file stays as the run left it.
-                data["state"] = "died"
-        runs.append(data)
+        runs.append(mark_if_dead(path, data, seen))
     return runs
+
+
+def mark_if_dead(path: Path, state: dict[str, Any], seen: os.stat_result) -> dict[str, Any]:
+    """A run's recorded state, saying "died" when its Ringer is gone.
+
+    seen is the state file's stat from before state was read from it."""
+    if not run_is_dead(state, seen.st_mtime):
+        return state
+    # It may have finished between the read and the check. Every write replaces
+    # the file, so one that still looks as it did holds what was read.
+    try:
+        now = path.stat()
+    except OSError:
+        now = seen
+    if (now.st_mtime_ns, now.st_size, now.st_ino) != (seen.st_mtime_ns, seen.st_size, seen.st_ino):
+        state = read_json_object(path, state)
+        if not run_is_dead(state, now.st_mtime):
+            return state
+    # Said in this answer only; the file stays as the run left it.
+    state["state"] = "died"
+    return state
 
 
 # An unfinished run whose process cannot be identified, and whose pid exists, is
@@ -6140,8 +6177,8 @@ class PersistentHudServer:
                             send_json_response(
                                 self,
                                 read_open_engine_doctor_health(
-                                    oe_home=Path("C:/Claude/open-engine"),
-                                    repo="dudarenok-maker/Castwright",
+                                    oe_home=OPEN_ENGINE_HOME,
+                                    repo=OPEN_ENGINE_REPO,
                                 ),
                             )
                         finally:
@@ -11974,9 +12011,13 @@ async def run_manifest(
 
 
 def hud_is_alive(port: int) -> bool:
+    """True when a persistent Ringside server answers on the port.
+
+    It asks for the page itself, which every version serves and which does not
+    slow down as runs accumulate, as /api/runs does."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=0.4) as response:
-            return response.status == 200
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.4) as response:
+            return response.status == 200 and b"<title>Ringside</title>" in response.read(4096)
     except Exception:
         return False
 

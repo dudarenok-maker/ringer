@@ -769,6 +769,74 @@ class ActivityEndpointTests(unittest.TestCase):
         self.recorded(pid=self.dead_pid(), state="finished", finished=True, age_s=7200)
         self.assertEqual("finished", self.listed())
 
+    def test_an_unchanged_state_file_is_read_once(self) -> None:
+        path = self.recorded("dead", pid=self.dead_pid())
+        read_text, reads = Path.read_text, []
+
+        def counting(target: Path, *args: object, **kwargs: object) -> str:
+            reads.append(target.name)
+            return read_text(target, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "read_text", counting):
+            for scan in (ringer.scan_hud_run_states, ringer.scan_run_states):
+                reads.clear()
+                scan(self.state)
+                self.assertEqual(1, reads.count(path.name), scan.__name__)
+
+    def test_a_run_finishing_just_after_it_was_read_is_not_died(self) -> None:
+        pid, read_text = self.dead_pid(), Path.read_text
+        for same_size_and_time in (False, True):  # a coarse clock can leave only a new file
+            for name, scan in (("dashboard", ringer.scan_hud_run_states), ("index", ringer.scan_run_states)):
+                with self.subTest(name, same_size_and_time=same_size_and_time):
+                    path = self.recorded("dead", pid=pid, pad="x" * 40)
+                    before = path.stat()
+                    done = dict(json.loads(path.read_text(encoding="utf-8")), state="finished", finished=True)
+                    if same_size_and_time:
+                        done["pad"] = "x" * (40 - (len(json.dumps(done)) - before.st_size))
+
+                    def finishing(target: Path, *args: object, **kwargs: object) -> str:
+                        text = read_text(target, *args, **kwargs)
+                        if target == path and '"finished": false' in text:
+                            ringer.atomic_write_text(path, json.dumps(done))
+                            if same_size_and_time:
+                                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                                self.assertEqual(before.st_size, path.stat().st_size)
+                        return text
+
+                    with unittest.mock.patch.object(Path, "read_text", finishing):
+                        entry = next(r for r in scan(self.state) if r["run_id"] == "dead")
+                    self.assertEqual("finished", entry["state"])
+
+    def test_a_stale_run_that_writes_just_after_it_was_read_stays_live(self) -> None:
+        # No start time recorded, so only the file's age says it was abandoned.
+        read_text = Path.read_text
+        for name, scan in (("dashboard", ringer.scan_hud_run_states), ("index", ringer.scan_run_states)):
+            with self.subTest(name):
+                path = self.recorded("stale", age_s=7200)
+                again = path.read_text(encoding="utf-8")
+                writes = []
+
+                def resuming(target: Path, *args: object, **kwargs: object) -> str:
+                    text = read_text(target, *args, **kwargs)
+                    if target == path and not writes:
+                        writes.append(ringer.atomic_write_text(path, again))
+                    return text
+
+                with unittest.mock.patch.object(Path, "read_text", resuming):
+                    entry = next(r for r in scan(self.state) if r["run_id"] == "stale")
+                self.assertEqual((1, "live"), (len(writes), entry["state"]))
+
+    def test_the_index_page_lists_a_killed_run_as_died(self) -> None:
+        dead = self.recorded("dead", pid=self.dead_pid(), age_s=600)
+        self.recorded("working")
+        before = dead.read_bytes(), dead.stat().st_mtime_ns
+        entries = [e for e in ringer.scan_run_states(self.state) if e["run_id"] in ("dead", "working")]
+        self.assertEqual({"dead": "died", "working": "live"}, {e["run_id"]: e["state"] for e in entries})
+        self.assertEqual(before, (dead.read_bytes(), dead.stat().st_mtime_ns))
+        # Newest first still, by when each run last wrote.
+        self.assertEqual(["working", "dead"], [e["run_id"] for e in entries])
+        self.assertIn(">died</span>", ringer.render_artifact_index_html(entries))
+
     def test_a_stale_state_file_alone_does_not_make_a_run_died(self) -> None:
         start = ringer.process_start_time(os.getpid())
         identity = {} if start is None else {"pid_start": start, "pid_boot": ringer.process_boot_id()}
