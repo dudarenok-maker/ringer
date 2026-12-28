@@ -2361,6 +2361,7 @@ class ProcessTree:
 _INDEX_LOCK = threading.Lock()
 INDEX_REFRESH_S = 5.0
 INDEX_CPU_SHARE = 0.1  # of one core: a costly refresh is followed by a longer pause
+FINAL_INDEX_WRITES = 3  # at most, while other runs keep ending under them
 
 
 class StateWriter:
@@ -2397,6 +2398,8 @@ class StateWriter:
         self.summary: dict[str, int] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Snapshot and write in one turn, so an older state never lands over a newer.
+        self._write_lock = threading.Lock()
         self._index_thread: threading.Thread | None = None
         self._index_due = 0.0  # time.monotonic() of the next background index refresh
         self.artifact = artifact or ArtifactConfig(
@@ -2434,17 +2437,20 @@ class StateWriter:
         self.summary = self.build_summary()
         state = self.flush()
         self._write_final_report_safe(state)
-        self._write_final_index()
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
         self.flush()
-        if not self.finished:  # finish() already wrote it
-            self._write_final_index()
+        # Only here, once the writer thread is done with the run's state file.
+        self._write_final_index()
 
     def flush(self) -> dict[str, Any]:
+        with self._write_lock:
+            return self._flush()
+
+    def _flush(self) -> dict[str, Any]:
         state = self.snapshot()
         # atomic_write_json, not a fixed "<name>.json.tmp": the background
         # writer thread and an explicit flush (a signal handler, set_port)
@@ -2605,13 +2611,14 @@ class StateWriter:
             )
             atomic_write_text(self.report_path, report_html)
             atomic_write_text(self.version_path, version_html)
-            self.report_written = True
             self._append_library_version_safe(state)
             # Re-flush the plain state JSON so report_ready/report_path are accurate for
             # anything (Ringside) polling the state file right after the run ends.
             state = dict(state)
             state["report_ready"] = True
-            atomic_write_json(self.path, state)
+            with self._write_lock:
+                self.report_written = True
+                atomic_write_json(self.path, state)
         except Exception as exc:
             print(f"artifact render error (final report, non-fatal): {exc}", file=sys.stderr)
 
@@ -2673,13 +2680,19 @@ class StateWriter:
         except Exception as exc:
             print(f"artifact library reconcile error (non-fatal): {exc}", file=sys.stderr)
 
-    def _write_index_safe(self) -> None:
+    def _write_index_safe(
+        self, entries: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]] | None:
+        """Write the index, of entries if given; returns what it shows, or None."""
         try:
-            entries = scan_run_states(self.state_dir)
+            if entries is None:
+                entries = scan_run_states(self.state_dir)
             html = self.artifact_renderer.render_artifact_index_html(entries)
             atomic_write_text(self.artifact.index_out, html)
+            return entries
         except Exception as exc:
             print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
+            return None
 
     def _refresh_index_in_background(self) -> None:
         # The index reads every run under state_dir, so nothing that writes this
@@ -2705,9 +2718,29 @@ class StateWriter:
         self._index_due = time.monotonic() + pause
 
     def _write_final_index(self) -> None:
-        if self.artifact.enabled:
-            with _INDEX_LOCK:
-                self._write_index_safe()
+        if not self.artifact.enabled:
+            return
+        # In short waits: on Windows a wait with no limit cannot be interrupted.
+        while not _INDEX_LOCK.acquire(timeout=0.2):
+            pass
+        try:
+            # Another process ending now can write an index it scanned before this
+            # run finished; this one can do the same to it. So look again after
+            # writing: the last of the two to write then sees the other's end.
+            entries = self._write_index_safe()
+            for _ in range(FINAL_INDEX_WRITES - 1):
+                if entries is None:
+                    break
+                try:
+                    latest = scan_run_states(self.state_dir)
+                except Exception as exc:
+                    print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
+                    break
+                if settled_index_rows(latest) == settled_index_rows(entries):
+                    break
+                entries = self._write_index_safe(latest)
+        finally:
+            _INDEX_LOCK.release()
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
@@ -3753,6 +3786,14 @@ _RUN_INDEX_FIELDS = (
     "started_at", "artifact_path", "report_path", "report_ready",
     "pid", "pid_start", "pid_boot",  # for mark_if_dead, asked again on every scan
 )
+
+
+def settled_index_rows(entries: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """What the index shows, apart from how far each live run has got."""
+    return sorted(
+        (str(entry["run_id"]), "live" if entry["state"] == "live" else repr({**entry, "mtime": None}))
+        for entry in entries
+    )
 
 
 def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
@@ -10177,9 +10218,11 @@ class RingerRunner:
             final_state = True
             raise
         finally:
-            if final_state:
-                self.state_writer.finish()
-            self.state_writer.stop()
+            try:
+                if final_state:
+                    self.state_writer.finish()
+            finally:
+                self.state_writer.stop()
             if self.dashboard is not None:
                 self.dashboard.stop()
             self.logger.close()

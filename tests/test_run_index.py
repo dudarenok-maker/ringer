@@ -7,7 +7,9 @@ and each live run kept re-reading files that never change.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import io
 import json
 import os
 import sys
@@ -22,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ringer
+import ringer_pid
 
 WAIT_S = 20.0  # only reached when something is broken
 
@@ -83,6 +86,29 @@ class ScanCacheTests(RunIndexTestCase):
             self.assertEqual({"run": "died"}, self.listed())
         # "died" was said in that answer only, not remembered.
         self.assertEqual({"run": "live"}, self.listed())
+
+    def twice(self) -> list[dict[str, str]]:
+        """As read from the file, then as remembered."""
+        return [self.listed(), self.listed()]
+
+    def test_a_finished_run_whose_process_is_gone_stays_finished(self) -> None:
+        self.record("done", pid=os.getpid())
+        with unittest.mock.patch.object(ringer, "pid_is_alive", lambda *_args: False):
+            self.assertEqual([{"done": "finished"}] * 2, self.twice())
+
+    @unittest.skipIf(ringer.process_start_time(os.getpid()) is None, "no process start times here")
+    def test_a_run_whose_pid_was_reused_is_died(self) -> None:
+        self.record("run", state="live", finished=False, pid=os.getpid(), pid_start=1.0)
+        self.assertEqual([{"run": "died"}] * 2, self.twice())
+
+    @unittest.skipIf(ringer.process_start_time(os.getpid()) is None, "no process start times here")
+    def test_a_run_from_an_earlier_boot_is_died(self) -> None:
+        start = ringer.process_start_time(os.getpid())
+        self.record(
+            "run", state="live", finished=False, pid=os.getpid(), pid_start=start, pid_boot="earlier"
+        )
+        with unittest.mock.patch.object(ringer_pid, "process_boot_id", lambda: "this one"):
+            self.assertEqual([{"run": "died"}] * 2, self.twice())
 
     def test_a_deleted_run_is_forgotten(self) -> None:
         kept, gone = self.record("kept"), self.record("gone")
@@ -242,6 +268,29 @@ class DashboardScanTests(RunIndexTestCase):
         self.assertEqual([], ringer.scan_hud_run_states(self.root / "nowhere"))
 
 
+class RunEndingTests(unittest.TestCase):
+    """RingerRunner.run() must reach stop(): it is what writes the final index."""
+
+    def ran(self, work: unittest.mock.AsyncMock, **finish: object) -> list[str]:
+        runner = unittest.mock.MagicMock(runtimes=[object()], dashboard=None)
+        runner.lock, runner.kill_all_workers = threading.RLock(), unittest.mock.AsyncMock()
+        runner.runtimes = [unittest.mock.MagicMock(status="pass")]
+        runner._run_task = work
+        runner.state_writer.artifact = None
+        runner.state_writer.finish.configure_mock(**finish)
+        with unittest.mock.patch.object(ringer, "print_summary"), contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.suppress(asyncio.CancelledError, OSError, ValueError):
+                asyncio.run(ringer.RingerRunner.run(runner))
+        return [c[0] for c in runner.state_writer.method_calls if c[0] in ("finish", "stop")]
+
+    def test_every_way_out_stops_the_state_writer(self) -> None:
+        mock = unittest.mock.AsyncMock
+        self.assertEqual(["finish", "stop"], self.ran(mock()))
+        self.assertEqual(["finish", "stop"], self.ran(mock(side_effect=asyncio.CancelledError)))
+        self.assertEqual(["stop"], self.ran(mock(side_effect=ValueError)))
+        self.assertEqual(["finish", "stop"], self.ran(mock(), side_effect=OSError("disk full")))
+
+
 class BackgroundIndexTests(RunIndexTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -387,15 +436,158 @@ class BackgroundIndexTests(RunIndexTestCase):
         self.assertIn("1 pass / 0 fail", html)
         self.assertIn(">report</a>", html)
 
-    def test_finish_alone_leaves_the_final_state_in_the_index(self) -> None:
+    def test_the_final_index_is_written_once_by_stop(self) -> None:
         writer = self.started()
         self.index_done(writer)
         self.runtime.status = "pass"
-        writer.finish()
-        self.assertIn(">finished</span>", self.index.read_text(encoding="utf-8"))
-        scans = len(self.scans)
-        writer.stop()
-        self.assertEqual(scans, len(self.scans), "stop() wrote the same index again")
+        with self.index_writes() as writes:
+            writer.finish()
+            self.assertEqual([], writes, "finish() wrote the index before the writer thread ended")
+            writer.stop()
+        self.assertEqual(1, len(writes))
+        self.assertIn(">finished</span>", writes[0])
+
+    def test_a_late_write_by_the_writer_thread_does_not_undo_the_final_state(self) -> None:
+        writer = self.started()
+        self.index_done(writer)
+        replace = ringer._replace_with_retry
+        held, release, landed = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_replace(src: Path, dst: Path) -> None:
+            late = threading.current_thread() is writer._thread and dst == writer.path
+            if not late or held.is_set():
+                return replace(src, dst)
+            held.set()
+            release.wait(3)  # longer than stop() waits for the thread
+            replace(src, dst)
+            landed.set()
+
+        scan = ringer.scan_run_states
+
+        def final_scan(state_dir: Path):
+            release.set()  # a write still held lands just before the index reads
+            landed.wait(WAIT_S)
+            return scan(state_dir)
+
+        with unittest.mock.patch.object(ringer, "_replace_with_retry", slow_replace):
+            self.assertTrue(held.wait(WAIT_S))  # holding a "live" snapshot
+            self.runtime.status = "pass"
+            with unittest.mock.patch.object(ringer, "scan_run_states", final_scan):
+                writer.finish()
+                writer.stop()
+            writer._thread.join(WAIT_S)
+        self.assertEqual("finished", json.loads(writer.path.read_text(encoding="utf-8"))["state"])
+        html = self.index.read_text(encoding="utf-8")
+        self.assertIn(">finished</span>", html)
+        self.assertIn(">report</a>", html)
+
+    def test_every_write_of_the_state_file_is_in_turn(self) -> None:
+        write, unguarded = ringer.atomic_write_json, []
+        writer = self.writer()
+
+        def checking(path: Path, data: object) -> None:
+            if path == writer.path and not writer._write_lock.locked():
+                unguarded.append(data)
+            write(path, data)
+
+        with unittest.mock.patch.object(ringer, "atomic_write_json", checking):
+            writer.start()
+            self.release.set()
+            writer.finish()
+            writer.stop()
+        self.assertEqual([], unguarded)
+
+    @contextlib.contextmanager
+    def index_writes(self, between=None):
+        """The index pages written; between(n) runs after the nth scan, before its write."""
+        write, writes = ringer.atomic_write_text, []
+
+        def recording(path: Path, text: str) -> None:
+            if path == self.index:
+                writes.append(text)
+                if between:
+                    between(len(writes))
+            write(path, text)
+
+        with unittest.mock.patch.object(ringer, "atomic_write_text", recording):
+            yield writes
+
+    def ended(self, between) -> list[str]:
+        """Stop a writer while other runs change under its final index."""
+        writer = self.started()
+        self.index_done(writer)
+        with self.index_writes(between) as writes:
+            writer.stop()
+        return writes
+
+    def test_another_run_ending_under_the_final_write_is_written_again(self) -> None:
+        self.record("other")  # finished, its report not yet written
+        report = str(self.state / "other-report.html")
+
+        def other_ends(write: int) -> None:
+            if write == 1:
+                self.record("other", report_ready=True, report_path=report)
+
+        writes = self.ended(other_ends)
+        self.assertEqual(2, len(writes))
+        self.assertNotIn("other-report.html", writes[0])
+        self.assertIn("other-report.html", self.index.read_text(encoding="utf-8"))
+
+    def test_a_run_added_or_removed_under_the_final_write_is_written_again(self) -> None:
+        def another_appears(write: int) -> None:
+            if write == 1:
+                self.record("newcomer", state="live", finished=False)
+            elif write == 2:
+                (self.state / "runs" / "newcomer.json").unlink()
+
+        self.assertEqual(3, len(self.ended(another_appears)))
+
+    def test_a_live_run_that_only_progresses_is_not_written_again(self) -> None:
+        self.record("other", state="live", finished=False, elapsed_s=1)
+
+        def other_progresses(write: int) -> None:
+            self.record("other", state="live", finished=False, elapsed_s=60 + write)
+
+        self.assertEqual(1, len(self.ended(other_progresses)))
+
+    def test_the_final_index_gives_up_after_three_writes(self) -> None:
+        def always_another(write: int) -> None:
+            if write < 10:
+                self.record(f"newcomer{write}")
+
+        self.assertEqual(3, len(self.ended(always_another)))
+
+    def test_waiting_for_another_index_scan_can_be_interrupted(self) -> None:
+        waits: list[float] = []
+
+        class Busy:
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                waits.append(timeout)
+                if len(waits) == 3:
+                    raise KeyboardInterrupt  # as Ctrl+C does between two waits
+                return False
+
+            def __enter__(self) -> None:
+                raise AssertionError("waited with no time limit")
+
+            def __exit__(self, *_exc: object) -> None:
+                pass
+
+        writer = self.writer()
+        with unittest.mock.patch.object(ringer, "_INDEX_LOCK", Busy()):
+            with self.assertRaises(KeyboardInterrupt):
+                writer.stop()
+        self.assertTrue(all(0 < wait <= 1 for wait in waits), waits)
+
+    def test_an_ending_run_leaves_a_waiting_background_refresh_unwritten(self) -> None:
+        for name, end in (("finished", lambda w: setattr(w, "finished", True)), ("stopping", lambda w: w._stop.set())):
+            with self.subTest(name):
+                writer = self.writer(name)
+                end(writer)
+                with unittest.mock.patch.object(writer, "_write_index_safe") as write:
+                    writer._index_once()
+                write.assert_not_called()
 
     def test_stop_alone_leaves_the_last_state_in_the_index(self) -> None:
         writer = self.started()
