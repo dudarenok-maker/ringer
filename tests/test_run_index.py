@@ -103,6 +103,105 @@ class ScanCacheTests(RunIndexTestCase):
         self.assertEqual({"run": "finished"}, self.listed())
 
 
+class IndexRenderTests(RunIndexTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.reports = self.root / "reports"
+        self.reports.mkdir()
+        self.renderer = ringer.ArtifactRenderer(self.state / "artifacts" / "mine.html")
+
+    def entry(self, run_id: str, report: str | None = None, **fields: object) -> dict[str, object]:
+        return {
+            "run_id": run_id,
+            "run_name": f"name <{run_id}>",
+            "identity": "test-agent",
+            "state": "finished",
+            "pass": 1,
+            "fail": 0,
+            "elapsed_s": 61,
+            "started_at": "",
+            "artifact_path": str(self.reports / f"{run_id}.html"),
+            "report_path": str(self.reports / report) if report else None,
+            "report_ready": bool(report),
+            "mtime": 1.0,
+            **fields,
+        }
+
+    def rendered(self, entries: list[dict[str, object]]) -> str:
+        """The kept renderer's page, checked against one that remembers nothing."""
+        html = self.renderer.render_artifact_index_html(entries)
+        fresh = ringer.ArtifactRenderer(self.state / "artifacts" / "mine.html")
+        self.assertEqual(ringer.render_artifact_index_html(entries, renderer=fresh), html)
+        return html
+
+    @contextlib.contextmanager
+    def linked(self):
+        file_href, names = ringer.file_href, []
+
+        def counting(path: Path) -> str:
+            names.append(path.name)
+            return file_href(path)
+
+        with unittest.mock.patch.object(ringer, "file_href", counting):
+            yield names
+
+    def test_only_a_changed_run_has_its_links_worked_out_again(self) -> None:
+        (self.reports / "there-report.html").write_text("report", encoding="utf-8")
+        entries = [
+            self.entry("live", state="live"),
+            self.entry("there", "there-report.html"),
+            self.entry("absent", "absent-report.html"),
+            self.entry("died", state="died"),
+        ]
+        first = self.rendered(entries)
+        entries[0] = dict(entries[0], elapsed_s=62, mtime=2.0)
+        entries[1] = dict(entries[1], mtime=2.0)  # a rewrite that changes nothing shown
+        with self.linked() as names:
+            again = self.renderer.render_artifact_index_html(entries)
+        self.assertEqual(["live.html"], names)
+        self.assertNotEqual(first, again)
+        self.assertEqual(again, self.rendered(entries))
+        self.assertIn(">01:02<", again)
+
+    def test_every_shown_field_counts_as_a_change(self) -> None:
+        entry = self.entry("run", "run-report.html")
+        self.rendered([entry])
+        for field, value in (
+            ("state", "died"),
+            ("run_name", "renamed"),
+            ("identity", "other"),
+            ("pass", 2),
+            ("fail", 1),
+            ("elapsed_s", 7200),
+            ("report_ready", False),
+            ("artifact_path", None),
+        ):
+            entry = dict(entry, **{field: value})
+            with self.subTest(field):
+                self.rendered([entry])
+
+    def test_a_report_that_is_not_html_is_linked_as_the_file_comes_and_goes(self) -> None:
+        source = self.reports / "notes.md"
+        entries = [self.entry("run", "notes.md")]
+        absent = self.rendered(entries)
+        source.write_text("first words", encoding="utf-8")
+        present = self.rendered(entries)
+        self.assertNotEqual(absent, present)
+        source.write_text("second words, longer", encoding="utf-8")
+        self.renderer.render_artifact_index_html(entries)
+        [wrapper] = (self.state / "artifacts" / "view").rglob("*.html")
+        self.assertIn("second words", wrapper.read_text(encoding="utf-8"))
+        source.unlink()
+        self.assertEqual(absent, self.rendered(entries))
+
+    def test_a_deleted_run_leaves_the_kept_rows(self) -> None:
+        entries = [self.entry("kept"), self.entry("gone")]
+        self.rendered(entries)
+        self.assertEqual(2, len(self.renderer._index_rows))
+        self.rendered(entries[:1])
+        self.assertEqual(1, len(self.renderer._index_rows))
+
+
 class DashboardScanTests(RunIndexTestCase):
     def finished_runs(self, count: int) -> None:
         for number in range(count):
@@ -304,6 +403,27 @@ class BackgroundIndexTests(RunIndexTestCase):
         self.runtime.status = "pass"
         writer.stop()
         self.assertIn("1 pass / 0 fail", self.index.read_text(encoding="utf-8"))
+
+    def pause_after_a_refresh_costing(self, cpu_s: float) -> tuple[float, float]:
+        """The shortest and longest the wait set by a refresh can have been."""
+        writer = self.writer()
+        with unittest.mock.patch.object(writer, "_write_index_safe"), unittest.mock.patch.object(
+            ringer.time, "thread_time", side_effect=[100.0, 100.0 + cpu_s]
+        ):
+            before = time.monotonic()
+            writer._index_once()
+            after = time.monotonic()
+        return writer._index_due - after, writer._index_due - before
+
+    def test_a_costly_refresh_is_followed_by_a_long_pause(self) -> None:
+        low, high = self.pause_after_a_refresh_costing(2.0)
+        self.assertLessEqual(low, 18.0 + 1e-6)  # nine times its cost: a tenth of a core
+        self.assertGreaterEqual(high, 18.0 - 1e-6)
+
+    def test_a_cheap_refresh_still_waits_the_usual_interval(self) -> None:
+        low, high = self.pause_after_a_refresh_costing(0.1)
+        self.assertLessEqual(low, ringer.INDEX_REFRESH_S + 1e-6)
+        self.assertGreaterEqual(high, ringer.INDEX_REFRESH_S - 1e-6)
 
     def test_an_index_failure_is_not_fatal(self) -> None:
         def broken(_state_dir: Path):

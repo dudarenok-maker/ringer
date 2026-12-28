@@ -2360,6 +2360,7 @@ class ProcessTree:
 # older one never lands over a newer.
 _INDEX_LOCK = threading.Lock()
 INDEX_REFRESH_S = 5.0
+INDEX_CPU_SHARE = 0.1  # of one core: a costly refresh is followed by a longer pause
 
 
 class StateWriter:
@@ -2692,11 +2693,16 @@ class StateWriter:
 
     def _index_once(self) -> None:
         with _INDEX_LOCK:
+            # This thread's CPU time, so neither waiting for the disk nor a busy
+            # machine lengthens the pause.
+            began = time.thread_time()
             # Once the run is ending, finish() or stop() writes the index itself;
             # a write begun here could be cut off by the process exiting.
             if not (self.finished or self._stop.is_set()):
                 self._write_index_safe()
-        self._index_due = time.monotonic() + INDEX_REFRESH_S
+            cost = time.thread_time() - began
+        pause = max(INDEX_REFRESH_S, cost * (1 / INDEX_CPU_SHARE - 1))
+        self._index_due = time.monotonic() + pause
 
     def _write_final_index(self) -> None:
         if self.artifact.enabled:
@@ -4433,6 +4439,7 @@ class ArtifactRenderer:
     def __init__(self, artifact_path: Path) -> None:
         self.artifact_dir = artifact_path.parent
         self._wrapper_cache: dict[tuple[Path, Path], tuple[int, int]] = {}
+        self._index_rows: dict[str, str] = {}
         self._last_task_status: dict[str, str] = {}
         self._last_run_state: str | None = None
         self._seen_transition_keys: set[tuple[str, str]] = set()
@@ -4445,7 +4452,9 @@ class ArtifactRenderer:
         return render_final_report_html(state, renderer=self, force_wrappers=True, page_path=page_path)
 
     def render_artifact_index_html(self, entries: list[dict[str, Any]]) -> str:
-        return render_artifact_index_html(entries, renderer=self, force_wrappers=False)
+        return render_artifact_index_html(
+            entries, renderer=self, force_wrappers=False, row_cache=self._index_rows
+        )
 
     def transition_feed(self, state: dict[str, Any], *, limit: int | None = None) -> list[dict[str, str]]:
         self.record_transitions(state)
@@ -5281,43 +5290,36 @@ def render_task_links(
     return " &middot; ".join(links) if links else '<span class="muted">—</span>'
 
 
-def render_artifact_index_html(
-    entries: list[dict[str, Any]],
-    renderer: ArtifactRenderer | None = None,
-    *,
-    force_wrappers: bool = False,
+def artifact_index_row(
+    entry: dict[str, Any], renderer: ArtifactRenderer | None, force_wrappers: bool
 ) -> str:
-    """Multi-run index: one pane of glass across every run under this state_dir."""
-    rows = []
-    for entry in entries:
-        state_label = str(entry.get("state", "live"))
-        fail_n = entry.get("fail", 0) or 0
-        color = status_color(state_label if state_label in STATUS_COLORS else ("fail" if fail_n else "pass"))
-        run_name = html_escape(str(entry.get("run_name", "ringer")))
-        identity = html_escape(str(entry.get("identity", "unknown")))
-        elapsed = fmt_duration(entry.get("elapsed_s"))
-        pass_n = entry.get("pass", 0)
-        links: list[str] = []
-        artifact_path = entry.get("artifact_path")
-        if artifact_path:
-            links.append(f'<a href="{html_escape(file_href(Path(str(artifact_path))))}">live</a>')
-        if entry.get("report_ready") and entry.get("report_path"):
-            report_path = Path(str(entry["report_path"]))
-            href = (
-                renderer.link_for_source(
-                    report_path,
-                    run_id=str(entry.get("run_id") or "run"),
-                    run_name=str(entry.get("run_name") or "ringer"),
-                    task_key="run",
-                    force=force_wrappers,
-                )
-                if renderer
-                else file_href(report_path)
+    state_label = str(entry.get("state", "live"))
+    fail_n = entry.get("fail", 0) or 0
+    color = status_color(state_label if state_label in STATUS_COLORS else ("fail" if fail_n else "pass"))
+    run_name = html_escape(str(entry.get("run_name", "ringer")))
+    identity = html_escape(str(entry.get("identity", "unknown")))
+    elapsed = fmt_duration(entry.get("elapsed_s"))
+    pass_n = entry.get("pass", 0)
+    links: list[str] = []
+    artifact_path = entry.get("artifact_path")
+    if artifact_path:
+        links.append(f'<a href="{html_escape(file_href(Path(str(artifact_path))))}">live</a>')
+    if entry.get("report_ready") and entry.get("report_path"):
+        report_path = Path(str(entry["report_path"]))
+        href = (
+            renderer.link_for_source(
+                report_path,
+                run_id=str(entry.get("run_id") or "run"),
+                run_name=str(entry.get("run_name") or "ringer"),
+                task_key="run",
+                force=force_wrappers,
             )
-            links.append(f'<a href="{html_escape(href)}">report</a>')
-        links_html = " &middot; ".join(links) if links else '<span class="muted">—</span>'
-        rows.append(
-            f"""<tr>
+            if renderer
+            else file_href(report_path)
+        )
+        links.append(f'<a href="{html_escape(href)}">report</a>')
+    links_html = " &middot; ".join(links) if links else '<span class="muted">—</span>'
+    return f"""<tr>
           <td><span class="chip" style="background:{color}">{html_escape(state_label)}</span></td>
           <td class="mono">{run_name}</td>
           <td class="mono">{identity}</td>
@@ -5325,7 +5327,36 @@ def render_artifact_index_html(
           <td class="mono">{elapsed}</td>
           <td class="mono">{links_html}</td>
         </tr>"""
-        )
+
+
+def render_artifact_index_html(
+    entries: list[dict[str, Any]],
+    renderer: ArtifactRenderer | None = None,
+    *,
+    force_wrappers: bool = False,
+    row_cache: dict[str, str] | None = None,
+) -> str:
+    """Multi-run index: one pane of glass across every run under this state_dir.
+
+    row_cache keeps rows between calls: resolving a row's links is what costs."""
+    rows = []
+    kept: dict[str, str] = {}
+    for entry in entries:
+        key = None
+        report = entry.get("report_ready") and entry.get("report_path")
+        # The link to a report that is not HTML follows whether the file is there,
+        # and its wrapper page follows the file: worked out every time.
+        if row_cache is not None and not (report and not is_html_artifact(Path(str(report)))):
+            key = repr({**entry, "mtime": None})  # everything a row shows
+        row = row_cache.get(key) if key else None
+        if row is None:
+            row = artifact_index_row(entry, renderer, force_wrappers)
+        if key:
+            kept[key] = row
+        rows.append(row)
+    if row_cache is not None:  # rows of deleted or changed runs drop out
+        row_cache.clear()
+        row_cache.update(kept)
     body = "".join(rows) if rows else '<tr><td colspan="6" class="muted">no runs recorded yet</td></tr>'
     return f"""<!doctype html>
 <html lang="en">
