@@ -5781,7 +5781,8 @@ def run_open_engine_action(
         if not answer["ok"] and isinstance(error, dict) and error.get("code") == "internal":
             # Unlike the other codes' messages, this one is not written for the
             # user and can show local paths.
-            print(f"oe-api.ps1 {action} failed: {error.get('message')}", file=sys.stderr)
+            with contextlib.suppress(Exception):  # a closed terminal must not lose the answer
+                print(f"oe-api.ps1 {action} failed: {error.get('message')}", file=sys.stderr)
             return open_engine_error("internal", "Open Engine hit an internal error; Ringer's log has the details.")
         return answer
     return open_engine_error("internal", f"oe-api.ps1 gave no readable answer (exit {proc.returncode})")
