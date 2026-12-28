@@ -3714,16 +3714,13 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
         return entries
     for path in paths:
         try:
+            seen = path.stat()  # before the read, for mark_if_dead
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
         if not isinstance(data, dict):
             continue
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        data = mark_if_dead(path, data, mtime)
+        data = mark_if_dead(path, data, seen)
         entries.append(
             {
                 "run_id": data.get("run_id", path.stem),
@@ -3737,7 +3734,7 @@ def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
                 "artifact_path": data.get("artifact_path"),
                 "report_path": data.get("report_path"),
                 "report_ready": data.get("report_ready", False),
-                "mtime": mtime,
+                "mtime": seen.st_mtime,
             }
         )
     entries.sort(key=lambda item: item["mtime"], reverse=True)
@@ -5820,21 +5817,35 @@ def scan_hud_run_states(state_dir: Path, *, limit: int = 12) -> list[dict[str, A
     paths.sort(key=path_mtime, reverse=True)
     runs: list[dict[str, Any]] = []
     for path in paths[:limit]:
+        try:
+            seen = path.stat()  # before the read, for mark_if_dead
+        except OSError:
+            continue
         data = read_json_object(path, {})
         if not data:
             continue
-        runs.append(mark_if_dead(path, data, path_mtime(path)))
+        runs.append(mark_if_dead(path, data, seen))
     return runs
 
 
-def mark_if_dead(path: Path, state: dict[str, Any], written: float) -> dict[str, Any]:
-    """A run's recorded state, saying "died" when its Ringer is gone."""
-    if run_is_dead(state, written):
-        # It may have finished between the read and the check.
+def mark_if_dead(path: Path, state: dict[str, Any], seen: os.stat_result) -> dict[str, Any]:
+    """A run's recorded state, saying "died" when its Ringer is gone.
+
+    seen is the state file's stat from before state was read from it."""
+    if not run_is_dead(state, seen.st_mtime):
+        return state
+    # It may have finished between the read and the check. Every write replaces
+    # the file, so one that still looks as it did holds what was read.
+    try:
+        now = path.stat()
+    except OSError:
+        now = seen
+    if (now.st_mtime_ns, now.st_size, now.st_ino) != (seen.st_mtime_ns, seen.st_size, seen.st_ino):
         state = read_json_object(path, state)
-        if not state.get("finished"):
-            # Said in this answer only; the file stays as the run left it.
-            state["state"] = "died"
+        if not run_is_dead(state, now.st_mtime):
+            return state
+    # Said in this answer only; the file stays as the run left it.
+    state["state"] = "died"
     return state
 
 
