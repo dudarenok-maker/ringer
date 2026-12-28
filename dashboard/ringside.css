@@ -1021,7 +1021,8 @@ dialog p {
 .state-running .lane-detail {
   color: var(--blue);
 }
-.state-paused .lane-detail {
+.state-paused .lane-detail,
+.state-handoff .lane-detail {
   color: var(--amber);
 }
 .state-failing .lane-detail,

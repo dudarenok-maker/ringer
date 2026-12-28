@@ -15,6 +15,10 @@
         })[c],
     );
   const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+  // Open Engine marks a lane or engine that only handed off its last runs, which
+  // is worth seeing but is not failing. Anything else it flags is.
+  const isHandoff = (row) => row.flag_kind === "handoff";
+  const HANDOFF_TEXT = "handed off its last 3 runs";
   const storage = (key, value) => {
     try {
       if (value === undefined) return localStorage.getItem(key);
@@ -743,6 +747,7 @@
 
     function safeState(lane) {
       const state = String(lane?.state ?? "");
+      if (state === "failing" && isHandoff(lane)) return "handoff";
       return KNOWN_STATES.has(state) ? state : "unknown";
     }
     // "Mon D, HH:MM" in the viewer's local time. The date is needed because a
@@ -782,6 +787,8 @@
         }
         case "failing":
           return `failing ${num(lane.ok)}/${num(lane.recent)}`;
+        case "handoff":
+          return HANDOFF_TEXT;
         case "idle":
           return "idle";
         default:
@@ -900,9 +907,8 @@
       engHead.hidden = true;
       engTable.hidden = true;
     }
-    // An engine that only handed off its last runs is worth seeing, not counting.
-    // An older doctor sends no flag_kind: everything it flags is failing.
-    const isHandoff = (e) => e.flag_kind === "handoff";
+    // Hand-offs are not counted. An older doctor sends no flag_kind: everything it
+    // flags is failing.
     const isFailing = (e) => e.flagged && !isHandoff(e);
     const errorsOf = (data) =>
       Array.isArray(data.errors) ? data.errors.filter((e) => e) : [];
@@ -948,7 +954,7 @@
             : isFailing(e)
               ? "health-row-flagged"
               : "";
-          const note = isHandoff(e) ? "handed off its last 3 runs" : e.advice;
+          const note = isHandoff(e) ? HANDOFF_TEXT : e.advice;
           return `<tr class="${tone}"><td>${esc(e.engine)}</td><td>${esc(rate)}</td><td>${esc(e.span_hrs)}h</td><td>${esc(note)}</td></tr>`;
         })
         .join("");
@@ -1065,7 +1071,7 @@
       ) {
         try {
           new Notification("Open Engine needs a look", {
-            body: `${data.tickets.length} stuck ticket(s), ${failing.length} flagged engine(s)${data.partial ? " (partial - some findings may be missing)" : ""}`,
+            body: `${data.tickets.length} stuck ticket(s), ${failing.length} failing engine(s)${data.partial ? " (partial - some findings may be missing)" : ""}`,
           });
         } catch (_) {}
       }

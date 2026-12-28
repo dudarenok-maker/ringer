@@ -1185,7 +1185,50 @@ async function healthPanel() {
     engine("passer", { flagged: true, flag_kind: "handoff" }),
     engine("broken", { flagged: true, flag_kind: "failing" }),
   ]);
-  assert.deepEqual(notes, ["0 stuck ticket(s), 1 flagged engine(s)"]);
+  assert.deepEqual(notes, ["0 stuck ticket(s), 1 failing engine(s)"]);
+}
+// The lane strip: a lane that only handed off its last runs is amber.
+async function laneStrip() {
+  const lane = (engine, extra) => ({
+    engine,
+    state: "failing",
+    ok: 9,
+    recent: 11,
+    span_hours: 24,
+    ...extra,
+  });
+  const env = environment({
+    ...data,
+    "/api/lanes": {
+      lanes: [
+        lane("passer", { flag_kind: "handoff" }),
+        lane("broken", { flag_kind: "failing" }),
+        lane("older"),
+        lane("unflagged", { flag_kind: null }),
+        lane("odd", { flag_kind: '"><b>x</b>' }),
+        lane("busy", { state: "running", flag_kind: "handoff" }),
+      ],
+    },
+  });
+  await settle();
+  const html = env.el("lanes-panel").innerHTML;
+  const [passer, broken, older, unflagged, odd, busy] = html
+    .split('<span class="lane-chip ')
+    .slice(1);
+  assert.match(passer, /^state-handoff" title="state: handoff - 9\/11 /);
+  assert.match(passer, />handed off its last 3 runs</);
+  for (const red of [broken, older, unflagged, odd])
+    assert.match(red, /^state-failing".*>failing 9\/11</);
+  assert.match(busy, /^state-running"/);
+  assert.doesNotMatch(html, /<b>/);
+  const css = fs.readFileSync(
+    path.join(__dirname, "../dashboard/ringside.css"),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.state-handoff \.lane-detail\s*\{\s*color: var\(--amber\);/,
+  );
 }
 // The per-run dashboard's artifact frame: its own functions, a recording frame.
 function dashboardArtifactFrame() {
@@ -1254,6 +1297,7 @@ function dashboardArtifactFrame() {
   dashboardArtifactFrame();
   stylesheet();
   await healthPanel();
+  await laneStrip();
   const env = environment(data);
   await settle();
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);
