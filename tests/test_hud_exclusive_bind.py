@@ -26,6 +26,7 @@ from ringer import (  # noqa: E402
     PersistentHudServer,
     ReusableThreadingHTTPServer,
 )
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 
 
 def free_port() -> int:

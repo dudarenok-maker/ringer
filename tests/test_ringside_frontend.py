@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import ringer  # noqa: E402
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 
 
 class RingsideFrontendTests(unittest.TestCase):

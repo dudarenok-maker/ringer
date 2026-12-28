@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
 import ringer_activity  # noqa: E402
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 
 TASKDIR = "C:\\work\\.ringer\\task_1"
 SESSION = "11111111-aaaa"

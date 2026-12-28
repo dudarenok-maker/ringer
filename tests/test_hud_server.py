@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
 from ringer import PersistentHudServer, WORKER_LOG_TAIL_BYTES  # noqa: E402
+from open_engine_isolation import setUpModule  # noqa: E402,F401
 
 
 class PersistentHudServerTests(unittest.TestCase):

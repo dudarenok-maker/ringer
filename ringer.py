@@ -7,6 +7,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -5717,6 +5718,8 @@ OPEN_ENGINE_WRITE_ACTIONS = frozenset(
 )
 OPEN_ENGINE_BODY_LIMIT = 4096
 OPEN_ENGINE_STATE_CACHE_S = 10.0
+OPEN_ENGINE_STATE_TRIES = 3
+OPEN_ENGINE_BODY_TIMEOUT_S = 5.0  # for a whole body, not for each read
 
 
 def open_engine_error(code: str, message: str) -> dict[str, Any]:
@@ -5745,10 +5748,14 @@ def run_open_engine_action(
     try:
         # stdout goes to a file, not a pipe: after a timeout subprocess.run waits
         # for a pipe to close, which a process the script started can hold open.
-        with tempfile.TemporaryFile() as out:
+        # stdin too: on Windows a pipe is written before the time limit is looked
+        # at, so a script that never reads would be waited on for ever.
+        with tempfile.TemporaryFile() as sent, tempfile.TemporaryFile() as out:
+            sent.write(request.encode("ascii"))
+            sent.seek(0)
             proc = runner(
                 argv,
-                input=request.encode("ascii"),
+                stdin=sent,
                 stdout=out,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout,
@@ -5770,6 +5777,13 @@ def run_open_engine_action(
     except (ValueError, RecursionError):
         answer = None
     if isinstance(answer, dict) and isinstance(answer.get("ok"), bool):
+        error = answer.get("error")
+        if not answer["ok"] and isinstance(error, dict) and error.get("code") == "internal":
+            # Unlike the other codes' messages, this one is not written for the
+            # user and can show local paths.
+            with contextlib.suppress(Exception):  # a closed terminal must not lose the answer
+                print(f"oe-api.ps1 {action} failed: {error.get('message')}", file=sys.stderr)
+            return open_engine_error("internal", "Open Engine hit an internal error; Ringer's log has the details.")
         return answer
     return open_engine_error("internal", f"oe-api.ps1 gave no readable answer (exit {proc.returncode})")
 
@@ -5801,14 +5815,18 @@ class OpenEngineControls:
 
     def state(self) -> dict[str, Any]:
         with self._state_lock:
-            generation = self._generation
             if self._cached is not None:
                 cached_generation, read_at, answer = self._cached
-                if cached_generation == generation and time.monotonic() - read_at < OPEN_ENGINE_STATE_CACHE_S:
+                if cached_generation == self._generation and time.monotonic() - read_at < OPEN_ENGINE_STATE_CACHE_S:
                     return answer
-            answer = run_open_engine_action("state", {}, runner=self.runner)
-            self._cached = (generation, time.monotonic(), answer)
-            return answer
+            # An action that starts or ends during a read makes it old: read again.
+            for _ in range(OPEN_ENGINE_STATE_TRIES):
+                generation = self._generation
+                answer = run_open_engine_action("state", {}, runner=self.runner)
+                if generation == self._generation:
+                    self._cached = (generation, time.monotonic(), answer)
+                    return answer
+            return open_engine_error("busy", "Open Engine kept changing while its state was read; try again.")
 
 
 def read_open_engine_tick(lock_path: Path, *, probe: Any = None) -> dict[str, Any]:
@@ -5899,6 +5917,14 @@ def send_error_safe(handler: BaseHTTPRequestHandler, code: HTTPStatus) -> None:
         pass
 
 
+def request_path(handler: BaseHTTPRequestHandler) -> str | None:
+    """The request's path, or None for a target that cannot be parsed, like http://[."""
+    try:
+        return urllib.parse.urlparse(handler.path).path
+    except ValueError:
+        return None
+
+
 def send_json_response(
     handler: BaseHTTPRequestHandler, data: dict[str, Any], status: HTTPStatus = HTTPStatus.OK
 ) -> None:
@@ -5912,6 +5938,40 @@ def send_json_response(
     )
 
 
+def read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+    """The declared body, or what came of it in time; nothing if it is huge or undeclared.
+
+    Read it before refusing anything: closing on unread bytes can reset the
+    connection and lose the answer. A sender that stalls or drips is given up on."""
+    lengths = handler.headers.get_all("Content-Length", [])
+    if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,7}", lengths[0]):
+        return b""
+    length = int(lengths[0])
+    if length > 16 * OPEN_ENGINE_BODY_LIMIT:
+        return b""
+    body = b""
+    deadline = time.monotonic() + OPEN_ENGINE_BODY_TIMEOUT_S
+    try:
+        while len(body) < length and (left := deadline - time.monotonic()) > 0:
+            handler.connection.settimeout(left)
+            chunk = handler.rfile.read1(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+    except OSError:
+        pass
+    handler.connection.settimeout(OPEN_ENGINE_BODY_TIMEOUT_S)  # for writing the answer
+    return body
+
+
+def finite_json_number(text: str) -> float:
+    """For json.loads: NaN, Infinity and numbers too big for a float are not JSON."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"not a JSON number: {text[:20]}")
+    return number
+
+
 def handle_open_engine_post(handler: BaseHTTPRequestHandler, controls: OpenEngineControls) -> None:
     """POST /api/oe/action. It changes things, so every check comes before the run."""
 
@@ -5920,15 +5980,7 @@ def handle_open_engine_post(handler: BaseHTTPRequestHandler, controls: OpenEngin
 
     lengths = handler.headers.get_all("Content-Length", [])
     declared = lengths[0] if len(lengths) == 1 and re.fullmatch(r"[0-9]{1,7}", lengths[0]) else None
-    body = b""
-    # Read before refusing anything: closing on unread bytes can reset the
-    # connection and lose the answer. A sender that stalls is given up on.
-    if declared is not None and int(declared) <= 16 * OPEN_ENGINE_BODY_LIMIT:
-        handler.connection.settimeout(5)
-        try:
-            body = handler.rfile.read(int(declared))
-        except OSError:
-            pass
+    body = read_request_body(handler)
     # Only the dashboard's own page: the Host is already known to be loopback,
     # and a sandboxed worker page sends "null", another local server its port.
     if handler.headers.get_all("Origin", []) != [f"http://{handler.headers['Host']}"]:
@@ -5947,7 +5999,9 @@ def handle_open_engine_post(handler: BaseHTTPRequestHandler, controls: OpenEngin
         refuse(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "bad_request", "the request is too large")
         return
     try:
-        request = json.loads(body.decode("utf-8")) if len(body) == int(declared) else None
+        request = json.loads(
+            body.decode("utf-8"), parse_constant=finite_json_number, parse_float=finite_json_number
+        ) if len(body) == int(declared) else None
     except (ValueError, RecursionError):
         request = None
     action = request.get("action") if isinstance(request, dict) else None
@@ -6254,7 +6308,10 @@ class PersistentHudServer:
 
         class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = request_path(self)
+                if path is None:
+                    send_error_safe(self, HTTPStatus.BAD_REQUEST)
+                    return
                 if path == "/api/viewer-ping":
                     server_ref.last_viewer_ping = time.monotonic()
                     send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
@@ -6443,7 +6500,12 @@ class PersistentHudServer:
                 send_error_safe(self, HTTPStatus.NOT_FOUND)
 
             def do_POST(self) -> None:  # noqa: N802
-                if urllib.parse.urlparse(self.path).path != "/api/oe/action":
+                path = request_path(self)
+                if path is None:
+                    read_request_body(self)
+                    send_error_safe(self, HTTPStatus.BAD_REQUEST)
+                    return
+                if path != "/api/oe/action":
                     send_error_safe(self, HTTPStatus.NOT_FOUND)
                     return
                 handle_open_engine_post(self, server_ref.open_engine)
@@ -6503,7 +6565,10 @@ class Dashboard:
 
         class Handler(LoopbackRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = request_path(self)
+                if path is None:
+                    send_error_safe(self, HTTPStatus.BAD_REQUEST)
+                    return
                 if path == "/":
                     body = read_dashboard_html().encode("utf-8")
                     send_response_body(
