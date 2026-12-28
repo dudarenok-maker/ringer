@@ -22,13 +22,21 @@ sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
 import ringer_pid  # noqa: E402
+import ringside_preview  # noqa: E402
+from open_engine_isolation import isolate_open_engine  # noqa: E402
 
 
 class OpenEngineEnvironmentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        isolate_open_engine(self.addCleanup)
+
     def test_environment_is_clean(self) -> None:
         env = ringer.open_engine_env({"Path": "p", "PSModulePath": "x", "psmodulepath": "y", "OE_IN_LANE": "1",
                                       "oe_claim_issue": "5", "OE_HOME": "h", "USERPROFILE": "u"})
-        self.assertEqual({"Path": "p", "OE_HOME": "h", "USERPROFILE": "u"}, env)
+        # Names first and no dict comparison: were the argument ignored, a failure
+        # would print the values of this machine's environment.
+        self.assertEqual(["OE_HOME", "Path", "USERPROFILE"], sorted(env))
+        self.assertTrue(env == {"Path": "p", "OE_HOME": "h", "USERPROFILE": "u"}, "a value was changed")
 
     def test_doctor_runs_with_it(self) -> None:
         seen: dict = {}
@@ -202,6 +210,15 @@ class OpenEngineActionTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(answer))
         self.assertIn("Cannot find C:\\secret\\x", log.getvalue())
 
+    def test_a_log_that_cannot_be_written_does_not_lose_the_answer(self) -> None:
+        reply = {"v": 1, "ok": False, "error": {"code": "internal", "message": "x"}}
+        closed = mock.Mock()
+        closed.write.side_effect = OSError("the terminal is gone")
+        with mock.patch.object(sys, "stderr", closed):
+            answer = ringer.run_open_engine_action("state", {}, runner=FakeRunner(reply))
+        self.assertEqual("internal", answer["error"]["code"])
+        closed.write.assert_called()
+
     def test_state_that_keeps_changing_is_not_answered(self) -> None:
         controls = ringer.OpenEngineControls()
         reads = []
@@ -280,7 +297,7 @@ class OpenEngineRouteTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def post(self, body: bytes = OK, changes: dict | None = None) -> tuple[int, dict, bytes]:
+    def post(self, body: bytes = OK, changes: dict | None = None, send: bool = True) -> tuple[int, dict, bytes]:
         """A POST as the dashboard sends it, with headers changed or (None) left out."""
         headers = {
             "Host": "127.0.0.1:{port}",
@@ -290,7 +307,7 @@ class OpenEngineRouteTests(unittest.TestCase):
             **(changes or {}),
         }
         sent = {name: value.format(port=self.port) for name, value in headers.items() if value is not None}
-        return self.request("POST", "/api/oe/action", sent, body)
+        return self.request("POST", "/api/oe/action", sent, body if send else b"")
 
     def get(self, path: str) -> dict:
         status, _, body = self.request("GET", path)
@@ -312,7 +329,9 @@ class OpenEngineRouteTests(unittest.TestCase):
         ]
         for changes, body, expected in refused:
             with self.subTest(changes=str(changes)[:80], body=body[:40]):
-                status, headers, _ = self.post(body, changes)
+                # A refused Host is answered without reading the body, and bytes left
+                # unread can reset the connection on Windows: send none.
+                status, headers, _ = self.post(body, changes, send="Host" not in changes)
                 self.assertEqual(expected, status)
                 if changes.get("Origin") != "tauri://localhost":  # the native window may read, not act
                     self.assertNotIn("Access-Control-Allow-Origin", headers)
@@ -484,6 +503,28 @@ class OpenEngineRouteTests(unittest.TestCase):
         self.assertEqual([], served["lanes"])
         applied.write_bytes(b"\0" * 20)
         self.assertIsNone(self.get("/api/lanes")["controls_applied"])
+
+
+class RingsidePreviewTests(unittest.TestCase):
+    def test_the_preview_buttons_cannot_reach_the_real_open_engine(self) -> None:
+        seen: list = []
+
+        def start(_server):
+            seen.extend((ringer.OPEN_ENGINE_HOME, ringer.OPEN_ENGINE_LANE_STATUS_PATH))
+            raise KeyboardInterrupt  # before anything is served
+
+        # The preview sets these for good, so each is put back afterwards.
+        real = Path("the-real-open-engine")
+        with mock.patch.object(ringer, "OPEN_ENGINE_HOME", real), mock.patch.object(
+            ringer, "OPEN_ENGINE_LANE_STATUS_PATH", real / "lane-status.json"
+        ), mock.patch.object(ringer, "read_open_engine_doctor_health"), mock.patch.dict(os.environ), mock.patch.object(
+            sys, "argv", ["ringside_preview.py", "--empty"]
+        ), mock.patch.object(ringer.PersistentHudServer, "start", start):
+            with self.assertRaises(KeyboardInterrupt):
+                ringside_preview.main()
+        home, lanes = seen
+        self.assertEqual(lanes.parent / "open-engine", home)
+        self.assertTrue(lanes.parent.name.startswith("ringside-preview-"), lanes)
 
 
 class OpenEngineTickTests(unittest.TestCase):
