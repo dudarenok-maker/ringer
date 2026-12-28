@@ -2366,11 +2366,14 @@ FINAL_INDEX_WRITES = 3  # tries at most: a write can fail, or a run can end unde
 
 @contextlib.contextmanager
 def interruptible(lock: threading.Lock) -> Iterable[None]:
-    """Hold lock, waiting in short turns: on Windows Ctrl+C cannot end an unlimited wait."""
+    """Hold lock, polling for it so that Ctrl+C can end the wait.
+
+    A blocking acquire will not do on Windows: a Ctrl+C that arrives during one
+    is raised as it returns, which can be with the lock taken and unrecorded."""
     held = False
     try:
-        while not held:
-            held = lock.acquire(timeout=0.2)
+        while not (held := lock.acquire(blocking=False)):
+            time.sleep(0.05)
         yield
     finally:
         if held:

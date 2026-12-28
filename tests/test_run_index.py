@@ -667,12 +667,12 @@ class BackgroundIndexTests(RunIndexTestCase):
 
     def interrupted_waits(self, writer: ringer.StateWriter, holder: object, name: str, call) -> None:
         """call() waits for the lock holder.name in waits that Ctrl+C can end."""
-        waits: list[float] = []
+        tries: list[bool] = []  # whether each try would have blocked
 
         class Busy:
             def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-                waits.append(timeout)
-                if len(waits) == 3:
+                tries.append(blocking)
+                if len(tries) == 3:
                     raise KeyboardInterrupt  # as Ctrl+C does between two waits
                 return False
 
@@ -685,7 +685,37 @@ class BackgroundIndexTests(RunIndexTestCase):
         with unittest.mock.patch.object(holder, name, Busy()):
             with self.assertRaises(KeyboardInterrupt):
                 call()
-        self.assertTrue(all(0 < wait <= 1 for wait in waits), waits)
+        self.assertEqual([False] * 3, tries)
+
+    def test_ctrl_c_in_the_turn_that_gets_the_lock_leaves_it_free(self) -> None:
+        lock, other = threading.Lock(), threading.Event()
+        lock.acquire()  # another holder, who lets go during our first wait
+
+        def let_go_then_interrupt(*_args: object) -> None:
+            if not other.is_set():
+                other.set()
+                lock.release()
+            raise KeyboardInterrupt
+
+        class AsOnWindows:
+            """Ctrl+C during a blocking acquire is raised once it returns, lock and all."""
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                if not blocking:
+                    return lock.acquire(blocking=False)
+                other.set()
+                lock.release()
+                lock.acquire()
+                raise KeyboardInterrupt
+
+            def release(self) -> None:
+                lock.release()
+
+        with unittest.mock.patch.object(ringer.time, "sleep", let_go_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                with ringer.interruptible(AsOnWindows()):
+                    self.fail("the interrupt was lost")
+        self.assertFalse(lock.locked())
 
     def test_waiting_for_another_index_scan_can_be_interrupted(self) -> None:
         writer = self.writer()
