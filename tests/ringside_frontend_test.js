@@ -1022,6 +1022,15 @@ function stylesheet() {
   assert.match(rules(".task-select")[0], /padding: 16px 18px;/);
   // "Searched" is eight characters of the trail's monospace.
   assert.match(rules(".step-row .step")[0], /62px 8ch minmax/);
+  // A long outcome wraps in a capped column, and on phones takes its own line
+  // under the summary.
+  assert.match(rules(".step-row .step")[0], /fit-content\(16ch\);/);
+  const narrow = css.slice(css.indexOf("@media (max-width: 700px)"));
+  assert.match(
+    narrow,
+    /\.step-row \.step \{\s*grid-template-columns: 62px 8ch minmax\(0, 1fr\);\s*\}/,
+  );
+  assert.match(narrow, /\.step-row \.step-state \{\s*grid-column: 3;\s*\}/);
 }
 // The per-run dashboard's artifact frame: its own functions, a recording frame.
 function dashboardArtifactFrame() {

@@ -635,7 +635,7 @@ h3 {
 }
 .step-row .step {
   display: grid;
-  grid-template-columns: 62px 8ch minmax(0, 1fr) auto;
+  grid-template-columns: 62px 8ch minmax(0, 1fr) fit-content(16ch);
   gap: 10px;
   width: 100%;
   text-align: left;
@@ -843,6 +843,12 @@ dialog p {
   }
 }
 @media (max-width: 700px) {
+  .step-row .step {
+    grid-template-columns: 62px 8ch minmax(0, 1fr);
+  }
+  .step-row .step-state {
+    grid-column: 3;
+  }
   .shell {
     display: block;
   }
