@@ -30,6 +30,10 @@
     views: new Map(),
     open: new Map(),
     details: new Map(),
+    // Per step: requests sent, the newest answered, and those to ask again.
+    asked: new Map(),
+    answered: new Map(),
+    retry: new Set(),
   });
   const state = {
     features: [],
@@ -558,8 +562,9 @@
       // The sandbox does not reach a tab that a link opens, so also forbid
       // script here, ahead of everything the worker wrote. Only a doctype (and
       // comments before it) may come first, or the page drops to quirks mode.
+      // Whitespace here is HTML's: \s also matches characters that open the body.
       const lead =
-        /^(?:\s|<!--(?!-?>)(?:(?!--!?>)[^])*-->)*<!doctype[^>]*>/i.exec(
+        /^(?:[\t\n\f\r ]|<!--(?!-?>)(?:(?!--!?>)[^])*-->)*<!doctype[^>]*>/i.exec(
           html,
         )?.[0] || "";
       html = `${lead}<meta http-equiv="Content-Security-Policy" content="script-src 'none'">${base}${html.slice(lead.length)}`;
@@ -1073,7 +1078,9 @@
   const taskLive = (run, task) =>
     Boolean(task) &&
     run?.state === "live" &&
-    ["working", "retry"].includes(kind(task, run));
+    ["working", "retry"].includes(kind(task, run)) &&
+    // While its check runs, the worker has already returned.
+    String(task.status || task.state || "").toLowerCase() !== "verifying";
   // A hung request must not leave its view busy for good.
   const ACTIVITY_TIMEOUT_MS = 10000;
   const unavailable = (view) =>
@@ -1116,6 +1123,10 @@
       if (agent) agents.add(agent);
     }
     for (const agent of agents) fetchSteps(act, agent);
+    for (const key of act.retry) {
+      const step = act.open.get(key);
+      if (step) loadDetail(act, step.from, step.id);
+    }
   }
   async function fetchSteps(act, agent) {
     if (!act.views.has(agent))
@@ -1183,6 +1194,8 @@
   }
   async function loadDetail(act, from, id) {
     const key = `${from}/${id}`;
+    const number = (act.asked.get(key) || 0) + 1;
+    act.asked.set(key, number);
     let detail;
     try {
       detail = await request(
@@ -1191,10 +1204,16 @@
         ACTIVITY_TIMEOUT_MS,
       );
     } catch (error) {
-      if (act.details.has(key)) return;
       detail = { error: error.message };
     }
-    if (act !== state.activity) return;
+    // An older answer arriving late must not replace a newer one.
+    if (act !== state.activity || number < (act.answered.get(key) || 0)) return;
+    act.answered.set(key, number);
+    if (detail.error) {
+      // Keep what is shown; the next poll asks again.
+      act.retry.add(key);
+      if (act.details.get(key) && !act.details.get(key).error) return;
+    } else act.retry.delete(key);
     act.details.set(key, detail);
     renderTrail(false);
   }
@@ -1257,7 +1276,8 @@
             const rows = stepList(
               act,
               step.agent,
-              live,
+              // An ended subagent's unfinished step has stopped with it.
+              live && running,
               [...parents, step.agent],
               alive,
             );

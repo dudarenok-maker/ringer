@@ -857,6 +857,108 @@ async function backgroundSteps() {
   await settle();
   assert.ok(nested.states().includes("in background"), nested.states());
 }
+// JavaScript counts these as whitespace and HTML does not: after one of them the
+// parser is already in the body, where it ignores a CSP meta.
+const NOT_HTML_SPACE = ["\u00a0", "\u000b", "\u2028", "\u3000", "\ufeff"];
+const HTML_SPACE_LEAD = "\t\n\f\r <!DOCTYPE html>";
+// Only a running worker, or a running subagent, has a running step.
+async function stoppedSteps() {
+  const unfinished = { id: "t", summary: "Test", status: "running" };
+  assert.deepEqual((await openTrail([unfinished])).states(), ["running..."]);
+  const checking = await openTrail([unfinished], { status: "verifying" });
+  assert.deepEqual(checking.states(), ["stopped"]);
+  const sub = {
+    "/api/activity/r1/k%201?agent=aa": {
+      available: true,
+      cursor: "a1",
+      reset: true,
+      steps: [{ id: "s1", seq: 1, kind: "ran", ...unfinished }],
+    },
+  };
+  for (const [status, expected] of [
+    ["running", "running..."],
+    ["failed", "stopped"],
+    ["ok", "stopped"],
+  ]) {
+    const nested = await openTrail(
+      [{ id: "ag", summary: "Review", status, agent: "aa" }],
+      { extra: sub },
+    );
+    nested.env.click({ step: "ag", in: "" });
+    await settle();
+    assert.equal(nested.states()[1], expected, status);
+  }
+}
+// A step's detail shows the newest answer, and a failed refresh is retried.
+async function detailRequests() {
+  const open = async () => {
+    const trail = await openTrail([
+      { id: "t", summary: "Make", status: "running" },
+    ]);
+    const detail = `${trail.url}?detail=t`;
+    const answers = [];
+    const slow = () =>
+      (trail.payload[detail] = new Promise((resolve, reject) =>
+        answers.push({ resolve, reject }),
+      ));
+    // The step changes, so its open detail is asked for again.
+    let cursor = 1;
+    const change = async (status = "running") => {
+      trail.payload[`${trail.url}?since=c${cursor}`] = {
+        available: true,
+        cursor: `c${++cursor}`,
+        reset: false,
+        steps: [
+          { id: "t", seq: 1, kind: "ran", summary: "Make", status, time: now },
+        ],
+      };
+      await trail.poll();
+    };
+    const shows = () => trail.env.el("activity").innerHTML;
+    return { ...trail, detail, answers, slow, change, shows };
+  };
+  const out = (output) => ({ input: "make", output });
+
+  // The older of two requests answers last.
+  const late = await open();
+  late.slow();
+  late.env.click({ step: "t", in: "" });
+  late.payload[late.detail] = out("error: no rule");
+  await late.change();
+  assert.match(late.shows(), /error: no rule/);
+  late.answers[0].resolve(out(""));
+  await settle();
+  assert.match(late.shows(), /error: no rule/);
+
+  // Answers in order are each shown, even with a newer request still out.
+  const slow = await open();
+  slow.slow();
+  slow.env.click({ step: "t", in: "" });
+  slow.slow();
+  await slow.change();
+  slow.answers[0].resolve(out("first"));
+  await settle();
+  assert.match(slow.shows(), /first/);
+
+  // The refresh after a step ends fails: the next poll asks again.
+  for (const before of [out(""), null]) {
+    const failed = await open();
+    failed.payload[failed.detail] = before ?? new Error("offline");
+    failed.env.click({ step: "t", in: "" });
+    await settle();
+    failed.payload[failed.detail] = new Error("offline");
+    await failed.change("failed");
+    failed.payload[failed.detail] = out("boom");
+    await failed.poll();
+    assert.match(failed.shows(), /boom/, String(before));
+    // Once it has arrived it is not asked for again.
+    const asked = () =>
+      failed.env.calls.filter((c) => String(c).includes("detail=t")).length;
+    const count = asked();
+    await failed.poll();
+    assert.equal(asked(), count);
+  }
+}
 // The per-run dashboard's artifact frame: its own functions, a recording frame.
 function dashboardArtifactFrame() {
   const page = fs.readFileSync(
@@ -911,6 +1013,13 @@ function dashboardArtifactFrame() {
     { kind: "src", value: "/artifacts/live/a.html", sandbox: undefined },
     { kind: "srcdoc", value: `${rule}<script>bad()</script>`, sandbox },
   ]);
+  context.showArtifactHtml("a", `${HTML_SPACE_LEAD}<p>x</p>`);
+  assert.equal(loads.at(-1).value, `${HTML_SPACE_LEAD}${rule}<p>x</p>`);
+  for (const space of NOT_HTML_SPACE) {
+    const page = `${space}<!doctype html><p>x</p>`;
+    context.showArtifactHtml("a", page);
+    assert.equal(loads.at(-1).value, `${rule}${page}`, escape(space));
+  }
 }
 
 (async () => {
@@ -1013,6 +1122,8 @@ function dashboardArtifactFrame() {
     ["<!-- <head> -->", ""],
     ["<!--><script>bad()</script>--><!doctype html>", ""],
     ["<script>bad()</script><head></head>", ""],
+    [HTML_SPACE_LEAD, HTML_SPACE_LEAD],
+    ...NOT_HTML_SPACE.map((space) => [`${space}<!doctype html>`, ""]),
   ]) {
     data["/artifacts/live/Release.html"] = page;
     env.timers.find((t) => t.ms === 2000).fn();
@@ -1158,6 +1269,8 @@ function dashboardArtifactFrame() {
   assert.match(tickets.el("task-table").innerHTML, /data-task="oe-heartbeat/);
   await activityTrail();
   await backgroundSteps();
+  await stoppedSteps();
+  await detailRequests();
   console.log(
     "PASS: activity trail, ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
   );

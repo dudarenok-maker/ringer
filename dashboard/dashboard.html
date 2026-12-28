@@ -2568,7 +2568,7 @@
         // Inline pages get no header and would run as this dashboard: sandbox
         // them, and forbid script in any tab their links open.
         frame.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads");
-        const lead = /^(?:\s|<!--(?!-?>)(?:(?!--!?>)[^])*-->)*<!doctype[^>]*>/i.exec(staticHtml)?.[0] || "";
+        const lead = /^(?:[\t\n\f\r ]|<!--(?!-?>)(?:(?!--!?>)[^])*-->)*<!doctype[^>]*>/i.exec(staticHtml)?.[0] || "";
         const page = `${lead}<meta http-equiv="Content-Security-Policy" content="script-src 'none'">${staticHtml.slice(lead.length)}`;
         frame[INLINE_FRAME_ATTR] = opts.force ? `${page}\n<!-- ringside-refresh:${Date.now()} -->` : page;
         displayedArtifactHtml = staticHtml;
