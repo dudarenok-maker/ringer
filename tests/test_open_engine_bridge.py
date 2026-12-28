@@ -95,7 +95,14 @@ class FakeRunner:
         self.entered = threading.Event()
 
     def __call__(self, argv, **kwargs):
-        self.calls.append((argv, {**kwargs, "sent": kwargs["stdin"].read()}))
+        # Never the environment itself: a failed assertion prints what is kept
+        # here, and the CI logs of this repo are public.
+        self.calls.append((argv, {
+            "sent": kwargs["stdin"].read(),
+            "timeout": kwargs["timeout"],
+            "creationflags": kwargs["creationflags"],
+            "oe_in_lane": "OE_IN_LANE" in kwargs["env"],
+        }))
         reply = self.reply  # what the command read, before any wait
         self.entered.set()
         if self.hold is not None:
@@ -128,8 +135,19 @@ class OpenEngineActionTests(unittest.TestCase):
             runner.requests()[0],
         )
         self.assertEqual(20.0, kwargs["timeout"])
-        self.assertNotIn("OE_IN_LANE", kwargs["env"])
+        self.assertFalse(kwargs["oe_in_lane"])
         self.assertEqual(getattr(subprocess, "CREATE_NO_WINDOW", 0), kwargs["creationflags"])
+
+    def test_a_failure_about_the_calls_does_not_print_the_environment(self) -> None:
+        secret = "fake-secret-7f3a"
+        runner = FakeRunner()
+        with mock.patch.dict(os.environ, {"FAKE_API_TOKEN": secret}):
+            ringer.run_open_engine_action("state", {}, runner=runner)
+        self.maxDiff = None  # a shortened diff could hide a leak
+        with self.assertRaises(AssertionError) as failure:
+            self.assertEqual([], runner.calls)
+        # assertFalse, so that a failure here does not print the text either
+        self.assertFalse(secret in str(failure.exception), "the recorded calls hold environment values")
 
     def test_refusal_from_open_engine_is_passed_on(self) -> None:
         reply = {"v": 1, "ok": False, "error": {"code": "unknown_lane", "message": "no such lane"}}
