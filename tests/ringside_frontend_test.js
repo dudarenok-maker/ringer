@@ -1162,6 +1162,27 @@ async function healthPanel() {
   assert.ok(!badge(handoffOnly).classList.contains("is-visible"));
   assert.match(findings(handoffOnly), />no open findings</);
 
+  // Everything the doctor sends is text, numbers included.
+  const marked = (name) => `<i>${name}</i>`;
+  const fields = (...names) =>
+    Object.fromEntries(names.map((name) => [name, marked(name)]));
+  const hostile = await open({
+    tickets: [fields("number", "severity", "kind", "evidence", "fix")],
+    errors: [fields("issue", "reason")],
+    engines: [fields("engine", "rate", "ok", "recent", "span_hrs", "advice")],
+  });
+  const shown =
+    findings(hostile) +
+    hostile.el("health-engines-table").querySelector("tbody").innerHTML;
+  assert.doesNotMatch(shown, /<i>/);
+  for (const name of [
+    "number severity kind evidence fix issue reason",
+    "engine rate ok recent span_hrs advice",
+  ]
+    .join(" ")
+    .split(" "))
+    assert.ok(shown.includes(`&lt;i&gt;${name}&lt;/i&gt;`), name);
+
   // The browser notification follows the badge: hand-offs raise none.
   const notes = [];
   class Notification {

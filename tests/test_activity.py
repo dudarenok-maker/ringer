@@ -807,6 +807,25 @@ class ActivityEndpointTests(unittest.TestCase):
                         entry = next(r for r in scan(self.state) if r["run_id"] == "dead")
                     self.assertEqual("finished", entry["state"])
 
+    def test_a_stale_run_that_writes_just_after_it_was_read_stays_live(self) -> None:
+        # No start time recorded, so only the file's age says it was abandoned.
+        read_text = Path.read_text
+        for name, scan in (("dashboard", ringer.scan_hud_run_states), ("index", ringer.scan_run_states)):
+            with self.subTest(name):
+                path = self.recorded("stale", age_s=7200)
+                again = path.read_text(encoding="utf-8")
+                writes = []
+
+                def resuming(target: Path, *args: object, **kwargs: object) -> str:
+                    text = read_text(target, *args, **kwargs)
+                    if target == path and not writes:
+                        writes.append(ringer.atomic_write_text(path, again))
+                    return text
+
+                with unittest.mock.patch.object(Path, "read_text", resuming):
+                    entry = next(r for r in scan(self.state) if r["run_id"] == "stale")
+                self.assertEqual((1, "live"), (len(writes), entry["state"]))
+
     def test_the_index_page_lists_a_killed_run_as_died(self) -> None:
         dead = self.recorded("dead", pid=self.dead_pid(), age_s=600)
         self.recorded("working")
