@@ -383,6 +383,9 @@ h3 {
   padding: 16px 18px;
   width: 100%;
 }
+.task-table td:first-child .meta {
+  padding: 0 18px 14px;
+}
 .task-table .badge {
   min-width: 0;
   white-space: nowrap;
@@ -632,7 +635,7 @@ h3 {
 }
 .step-row .step {
   display: grid;
-  grid-template-columns: 62px 46px minmax(0, 1fr) auto;
+  grid-template-columns: 62px 8ch minmax(0, 1fr) auto;
   gap: 10px;
   width: 100%;
   text-align: left;
@@ -685,8 +688,10 @@ h3 {
   margin: 22px 0 12px;
 }
 #log-check .check-output {
-  color: var(--red);
   max-height: 300px;
+}
+#log-check .check-output.check-failed {
+  color: var(--red);
 }
 .compact .sidebar,
 .compact .workspace {
@@ -787,6 +792,9 @@ dialog p {
   }
   .task-select {
     padding: 16px 12px;
+  }
+  .task-table td:first-child .meta {
+    padding: 0 12px 14px;
   }
   .output-layout {
     grid-template-columns: 240px minmax(0, 1fr);

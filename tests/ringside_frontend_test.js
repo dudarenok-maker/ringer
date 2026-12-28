@@ -959,6 +959,70 @@ async function detailRequests() {
     assert.equal(asked(), count);
   }
 }
+async function searchesAndChecks() {
+  const trail = await openTrail([
+    { id: "g", kind: "searched", summary: "def main" },
+  ]);
+  assert.match(trail.env.el("activity").innerHTML, /<span>Searched<\/span>/);
+  trail.env.el("back-to-run").onclick();
+  await settle();
+  assert.match(
+    trail.env.el("task-inspector").innerHTML,
+    /Searched def main<\/p>/,
+  );
+  // Only a failed check is marked, so only its output is red.
+  for (const [fields, failed] of [
+    [{ check_returncode: 1 }, true],
+    [{ check_timed_out: true }, true],
+    [{ check_returncode: 0 }, false],
+    [{}, false],
+  ]) {
+    const env = environment({
+      "/api/runs": {
+        runs: [
+          {
+            run_id: "c",
+            run_name: "Checks",
+            state: "live",
+            tasks: [{ key: "k", status: "running", ...fields }],
+          },
+        ],
+      },
+      "/api/library": { artifacts: {} },
+    });
+    await settle();
+    env.click({ action: "logs" });
+    await settle();
+    assert.equal(
+      /class="check-output check-failed"/.test(env.el("log-check").innerHTML),
+      failed,
+      JSON.stringify(fields),
+    );
+  }
+}
+// No layout engine here, so these rules are checked as written.
+function stylesheet() {
+  const css = fs.readFileSync(
+    path.join(__dirname, "../dashboard/ringside.css"),
+    "utf8",
+  );
+  const rules = (selector) =>
+    [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, names]) => names.trim() === selector)
+      .map(([, , body]) => body.trim().replace(/\s+/g, " "));
+  assert.doesNotMatch(rules("#log-check .check-output")[0], /color/);
+  assert.deepEqual(rules("#log-check .check-output.check-failed"), [
+    "color: var(--red);",
+  ]);
+  // The ticket link lines up with the task name, at both table paddings.
+  assert.deepEqual(rules(".task-table td:first-child .meta"), [
+    "padding: 0 18px 14px;",
+    "padding: 0 12px 14px;",
+  ]);
+  assert.match(rules(".task-select")[0], /padding: 16px 18px;/);
+  // "Searched" is eight characters of the trail's monospace.
+  assert.match(rules(".step-row .step")[0], /62px 8ch minmax/);
+}
 // The per-run dashboard's artifact frame: its own functions, a recording frame.
 function dashboardArtifactFrame() {
   const page = fs.readFileSync(
@@ -1024,6 +1088,7 @@ function dashboardArtifactFrame() {
 
 (async () => {
   dashboardArtifactFrame();
+  stylesheet();
   const env = environment(data);
   await settle();
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);
@@ -1271,6 +1336,7 @@ function dashboardArtifactFrame() {
   await backgroundSteps();
   await stoppedSteps();
   await detailRequests();
+  await searchesAndChecks();
   console.log(
     "PASS: activity trail, ticket numbers, retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
   );

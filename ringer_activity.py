@@ -41,8 +41,8 @@ TOOL_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "Bash": ("ran", ("description", "command")),
     "PowerShell": ("ran", ("description", "command")),
     "Read": ("read", ("file_path",)),
-    "Grep": ("read", ("pattern",)),
-    "Glob": ("read", ("pattern",)),
+    "Grep": ("searched", ("pattern",)),
+    "Glob": ("searched", ("pattern",)),
     "Edit": ("edited", ("file_path",)),
     "Write": ("edited", ("file_path",)),
     "NotebookEdit": ("edited", ("notebook_path", "file_path")),
@@ -52,7 +52,9 @@ TOOL_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
 
 
 # Verbs for a running subagent's newest step; kind "other" is the bare summary.
-LATEST_VERBS = {"said": "Said", "ran": "Ran", "read": "Read", "edited": "Edited"}
+LATEST_VERBS = {
+    "said": "Said", "ran": "Ran", "read": "Read", "searched": "Searched", "edited": "Edited",
+}
 
 
 def transcript_dir(taskdir: str, projects_root: Path) -> Path:

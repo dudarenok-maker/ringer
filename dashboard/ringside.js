@@ -362,7 +362,7 @@
     const reported =
       (task.check_returncode !== null && task.check_returncode !== undefined) ||
       task.check_timed_out;
-    return `<p class="check-label ${failed ? "retry" : "meta"}">${failed ? "Last check failed" : reported ? "Last check passed" : "Check has not reported yet"}</p><pre class="check-output">${esc(task.check_output_tail || task.setup_error || (reported ? `Exit code: ${task.check_returncode}${task.check_timed_out ? " · timed out" : ""}` : "No check output yet."))}</pre>`;
+    return `<p class="check-label ${failed ? "retry" : "meta"}">${failed ? "Last check failed" : reported ? "Last check passed" : "Check has not reported yet"}</p><pre class="check-output${failed ? " check-failed" : ""}">${esc(task.check_output_tail || task.setup_error || (reported ? `Exit code: ${task.check_returncode}${task.check_timed_out ? " · timed out" : ""}` : "No check output yet."))}</pre>`;
   }
   function renderInspector(run, task) {
     if (!task) {
@@ -1050,7 +1050,13 @@
     setInterval(backgroundPoll, 5 * 60 * 1000);
   }
   // The activity trail: what the agent is doing, read from its transcript.
-  const VERBS = { said: "Said", ran: "Ran", read: "Read", edited: "Edited" };
+  const VERBS = {
+    said: "Said",
+    ran: "Ran",
+    read: "Read",
+    searched: "Searched",
+    edited: "Edited",
+  };
   const pad2 = (value) => String(value).padStart(2, "0");
   const clockTime = (value) => {
     const d = new Date(value);

@@ -339,8 +339,8 @@ class ActivityTests(unittest.TestCase):
             ("Bash", {"command": "\n  ls -l\nsecond"}, "ran", "ls -l"),
             ("PowerShell", {"command": "Get-Date"}, "ran", "Get-Date"),
             ("Read", {"file_path": "a.py"}, "read", "a.py"),
-            ("Grep", {"pattern": "def x", "path": "src"}, "read", "def x"),
-            ("Glob", {"pattern": "**/*.py"}, "read", "**/*.py"),
+            ("Grep", {"pattern": "def x", "path": "src"}, "searched", "def x"),
+            ("Glob", {"pattern": "**/*.py"}, "searched", "**/*.py"),
             ("Edit", {"file_path": "b.py"}, "edited", "b.py"),
             ("Write", {"file_path": "c.py"}, "edited", "c.py"),
             ("NotebookEdit", {"notebook_path": "d.ipynb"}, "edited", "d.ipynb"),
@@ -432,6 +432,11 @@ class ActivityTests(unittest.TestCase):
         cursor = self.store.steps(TASKDIR)["cursor"]
         self.append(rec("assistant", "21:22:00", call("s2", "Bash", command="make")), path)
         self.assertEqual([("t2", "Ran make")], [(s["id"], s["latest"]) for s in self.steps(since=cursor)])
+
+    def test_a_subagents_newest_search_reads_searched(self) -> None:
+        path = self.launch_background_agent()
+        self.append(rec("assistant", "21:22:00", call("s2", "Grep", pattern="def x")), path)
+        self.assertEqual("Searched def x", self.step("t2")["latest"])
 
     def test_subagent_ends_on_end_turn_unless_something_follows(self) -> None:
         path = self.launch_background_agent()
