@@ -245,14 +245,15 @@ class OpenEngineActionTests(unittest.TestCase):
         fake = FakeRunner()
 
         def slow(argv, **kwargs):
-            clock[0] += 5
+            clock[0] += 12
             return fake(argv, **kwargs)
 
         controls.runner = slow
         with mock.patch.object(ringer.time, "monotonic", lambda: clock[0]):
-            self.assertEqual(5, controls.state()["age_s"])
+            self.assertEqual(12, controls.state()["age_s"])
             clock[0] += 3.25
-            self.assertEqual(8.25, controls.state()["age_s"])  # the kept answer
+            # Kept for ten seconds from its end, or a slow read would never be.
+            self.assertEqual(15.25, controls.state()["age_s"])
         self.assertEqual(1, len(fake.calls))
 
     def test_fresh_reads_that_waited_together_share_one_read(self) -> None:

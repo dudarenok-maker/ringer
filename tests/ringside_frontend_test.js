@@ -2311,6 +2311,12 @@ async function resumeQuestions() {
     page.payload["/api/oe/state"] = { v: 1, ok: true, state };
   };
   const queueAt = ago(5);
+  // Counts how often the Cancel button is given the focus.
+  const cancelFocus = (page) => {
+    const count = { n: 0 };
+    page.env.el("oe-dialog-cancel").focus = () => count.n++;
+    return count;
+  };
 
   // A queue with a reason is asked about, and Cancel or Escape send nothing.
   const tea = await withQueue({ paused_at: queueAt, reason: "tea" });
@@ -2425,7 +2431,10 @@ async function resumeQuestions() {
   same(later.sent(), [{ action: "queue.resume", args: {} }]);
   const reasoned = await silent();
   read(reasoned, (s) => Object.assign(s.queue, { at: ago(1), reason: "disk" }));
+  const late = cancelFocus(reasoned);
   await reasoned.click({ oe: "queue", want: "resume" });
+  // It opens some time after the click: typing must not answer it.
+  assert.equal(late.n, 1);
   same(reasoned.sent(), []);
   assert.match(message(reasoned), /It was paused: disk/);
   await reasoned.answer("ok");
@@ -2433,13 +2442,40 @@ async function resumeQuestions() {
 
   // Another pause than the one shown is asked about again.
   const other = await withQueue({ paused_at: queueAt, reason: "tea" });
-  read(other, (s) => (s.queue.reason = "disk"));
+  read(other, (s) => Object.assign(s.queue, { at: ago(1), reason: "disk" }));
+  const second = cancelFocus(other);
   await other.click({ oe: "queue", want: "resume" });
+  assert.equal(second.n, 0);
   await other.answer("ok");
+  assert.equal(second.n, 1);
   same(other.sent(), []);
   assert.match(message(other), /It was paused: disk/);
   await other.answer("ok");
   same(other.sent(), [{ action: "queue.resume", args: {} }]);
+
+  // So is one whose reason can be read by now.
+  const legible = await withQueue({ corrupt: true });
+  read(legible, (s) => (s.queue = { paused: true, at: ago(1), reason: "disk" }));
+  await legible.click({ oe: "queue", want: "resume" });
+  await legible.answer("ok");
+  same(legible.sent(), []);
+  assert.match(message(legible), /It was paused: disk/);
+
+  // The time tells pauses apart: the two texts can differ over a path. Without
+  // a time on one side the text has to do.
+  for (const [shownAt, readAt, reason, asks] of [
+    [queueAt, queueAt, "see run.log", 1],
+    [null, queueAt, "see run.log", 2],
+    [queueAt, null, "see run.log", 2],
+    [null, queueAt, "see x/run.log", 1],
+  ]) {
+    const page = await withQueue({ paused_at: shownAt, reason: "see x/run.log" });
+    read(page, (s) => Object.assign(s.queue, { at: readAt, reason }));
+    await page.click({ oe: "queue", want: "resume" });
+    await page.answer("ok");
+    assert.equal(page.sent().length, asks === 1 ? 1 : 0, `${shownAt} ${readAt}`);
+    assert.equal(Boolean(page.dialog.open), asks === 2);
+  }
 
   // So is the same reason given at another time, on a lane.
   const again = await controlsPage();
@@ -2455,8 +2491,13 @@ async function resumeQuestions() {
   // Already gone: say so and send nothing.
   const gone = await controlsPage();
   read(gone, (s) => (s.lanes[2].pause = null));
+  let focused = 0;
+  gone.env.el("lanes-panel").querySelectorAll = () => [
+    { dataset: { focus: "oe:pause:cline-glm" }, focus: () => focused++ },
+  ];
   await gone.click({ oe: "resume", lane: "cline-glm" });
   await gone.answer("ok");
+  assert.equal(focused, 1);
   same(gone.sent(), []);
   assert.equal(Boolean(gone.dialog.open), false, "asked again");
   assert.match(gone.lane("cline-glm"), />It is not paused, so nothing was sent\.</);

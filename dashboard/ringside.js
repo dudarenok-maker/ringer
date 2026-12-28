@@ -1466,7 +1466,8 @@
           { once: true },
         );
         dialog.showModal();
-        // Enter must not confirm something that cannot be taken back.
+        // A key press must not confirm something that cannot be taken back, or
+        // that was not on screen when it was made.
         if (careful) $("oe-dialog-cancel").focus();
       });
     }
@@ -1533,6 +1534,8 @@
                 ? "The reason it was paused could not be read."
                 : "It is now paused with no reason given.",
             ok: name ? "Resume" : "Resume queue",
+            // After a read it opens seconds after the click.
+            careful: shownPause !== seen,
           });
           if (answer === null) return;
         }
@@ -1544,18 +1547,22 @@
         const failed = await readState(true);
         busy = false;
         const now = failed ? undefined : pauseIn(confirmed.state, name);
+        // Each pause has its own time. Its text can differ between the snapshot
+        // and the answer, which shortens paths.
+        const sameReason = now?.reason === (shownPause?.reason ?? "");
+        const times = [second(shownPause?.since), second(now?.since)];
+        const samePause = times.every(Boolean)
+          ? times[0] === times[1]
+          : sameReason;
         // Unknown is sent once the question has said so, or it could never be
         // lifted here. For a lane Open Engine has the file and answers itself.
         const send =
           now === undefined
             ? unread || Boolean(name && !failed)
             : now &&
-              now.reason === (shownPause?.reason ?? "") &&
-              (unread ||
-                (!now.corrupt &&
-                  (quiet ||
-                    !shownPause.since ||
-                    second(shownPause.since) === second(now.since))));
+              (unread
+                ? sameReason
+                : !now.corrupt && (samePause || (quiet && sameReason)));
         note =
           now === null
             ? {
