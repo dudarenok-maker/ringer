@@ -558,7 +558,115 @@ class BackgroundIndexTests(RunIndexTestCase):
 
         self.assertEqual(3, len(self.ended(always_another)))
 
-    def test_waiting_for_another_index_scan_can_be_interrupted(self) -> None:
+    @contextlib.contextmanager
+    def held_file(self, held: Path, failures: int):
+        """The next replaces of one file fail, as they do while a reader holds it."""
+        replace, tried = ringer._replace_with_retry, []
+
+        def refusing(src: Path, dst: Path) -> None:
+            if dst == held:
+                tried.append(src)
+                if len(tried) <= failures:
+                    raise PermissionError("held open by a reader")
+            replace(src, dst)
+
+        with unittest.mock.patch.object(ringer, "_replace_with_retry", refusing):
+            yield tried
+
+    def finished_writer(self) -> ringer.StateWriter:
+        writer = self.started()  # the index says the run is live
+        self.index_done(writer)
+        self.runtime.status = "pass"
+        writer.finish()
+        return writer
+
+    def test_a_failed_final_index_write_is_tried_again(self) -> None:
+        writer = self.finished_writer()
+        with self.held_file(self.index, 2) as tried:
+            writer.stop()
+        self.assertEqual(3, len(tried))
+        self.assertIn(">finished</span>", self.index.read_text(encoding="utf-8"))
+
+    def test_an_index_that_stays_held_is_given_up_on_and_is_not_fatal(self) -> None:
+        writer = self.finished_writer()
+        with self.held_file(self.index, 99) as tried:
+            writer.stop()
+        self.assertEqual(3, len(tried))
+
+    def test_a_failed_rewrite_is_tried_again(self) -> None:
+        writer = self.finished_writer()
+        replace, tried = ringer._replace_with_retry, []
+
+        def second_refused(src: Path, dst: Path) -> None:
+            if dst == self.index:
+                tried.append(src)
+                if len(tried) == 1:
+                    self.record("newcomer")  # so the page must be written again
+                elif len(tried) == 2:
+                    raise PermissionError("held open by a reader")
+            replace(src, dst)
+
+        with unittest.mock.patch.object(ringer, "_replace_with_retry", second_refused):
+            writer.stop()
+        self.assertEqual(3, len(tried))
+        self.assertIn(">newcomer</td>", self.index.read_text(encoding="utf-8"))
+
+    def test_a_failed_final_scan_is_tried_again(self) -> None:
+        writer = self.finished_writer()
+        scan, calls = ringer.scan_run_states, []
+
+        def failing_once(state_dir: Path):
+            calls.append(state_dir)
+            if len(calls) == 1:
+                raise OSError("no listing just now")
+            return scan(state_dir)
+
+        with unittest.mock.patch.object(ringer, "scan_run_states", failing_once):
+            writer.stop()
+        self.assertIn(">finished</span>", self.index.read_text(encoding="utf-8"))
+
+    def test_a_failed_last_state_write_still_writes_the_final_index(self) -> None:
+        writer = self.finished_writer()
+        with self.held_file(writer.path, 99):
+            with self.assertRaises(PermissionError):
+                writer.stop()
+        state = json.loads(writer.path.read_text(encoding="utf-8"))
+        self.assertEqual(("finished", True), (state["state"], state["report_ready"]))
+        self.assertIn(">finished</span>", self.index.read_text(encoding="utf-8"))
+        self.assertFalse(writer._write_lock.locked())
+
+    def test_a_snapshot_taken_late_does_not_undo_the_final_state(self) -> None:
+        writer = self.started()
+        self.index_done(writer)
+        snapshot = writer.snapshot
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_snapshot() -> dict[str, object]:
+            state = snapshot()
+            if threading.current_thread() is writer._thread and not held.is_set():
+                held.set()
+                release.wait(WAIT_S)
+            return state
+
+        def end() -> None:
+            writer.finish()
+            writer.stop()
+
+        with unittest.mock.patch.object(writer, "snapshot", slow_snapshot):
+            self.assertTrue(held.wait(WAIT_S))  # holding what says "live"
+            self.runtime.status = "pass"
+            # As if the two seconds stop() gives the thread had already passed.
+            with unittest.mock.patch.object(writer._thread, "join"):
+                ending = self.in_thread(end)
+                ending.join(1)
+                release.set()
+                ending.join(WAIT_S)
+            writer._thread.join(WAIT_S)
+        self.assertEqual("finished", json.loads(writer.path.read_text(encoding="utf-8"))["state"])
+
+    def interrupted_waits(self, writer: ringer.StateWriter, holder: object, name: str, call) -> None:
+        """call() waits for the lock holder.name in waits that Ctrl+C can end."""
         waits: list[float] = []
 
         class Busy:
@@ -574,11 +682,23 @@ class BackgroundIndexTests(RunIndexTestCase):
             def __exit__(self, *_exc: object) -> None:
                 pass
 
-        writer = self.writer()
-        with unittest.mock.patch.object(ringer, "_INDEX_LOCK", Busy()):
+        with unittest.mock.patch.object(holder, name, Busy()):
             with self.assertRaises(KeyboardInterrupt):
-                writer.stop()
+                call()
         self.assertTrue(all(0 < wait <= 1 for wait in waits), waits)
+
+    def test_waiting_for_another_index_scan_can_be_interrupted(self) -> None:
+        writer = self.writer()
+        self.interrupted_waits(writer, ringer, "_INDEX_LOCK", writer._write_final_index)
+
+    def test_waiting_to_write_the_state_file_can_be_interrupted(self) -> None:
+        writer = self.writer()
+        for name, call in (
+            ("flush", writer.flush),
+            ("report", lambda: writer._write_final_report_safe(writer.snapshot())),
+        ):
+            with self.subTest(name):
+                self.interrupted_waits(writer, writer, "_write_lock", call)
 
     def test_an_ending_run_leaves_a_waiting_background_refresh_unwritten(self) -> None:
         for name, end in (("finished", lambda w: setattr(w, "finished", True)), ("stopping", lambda w: w._stop.set())):

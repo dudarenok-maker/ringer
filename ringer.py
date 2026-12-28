@@ -2361,7 +2361,20 @@ class ProcessTree:
 _INDEX_LOCK = threading.Lock()
 INDEX_REFRESH_S = 5.0
 INDEX_CPU_SHARE = 0.1  # of one core: a costly refresh is followed by a longer pause
-FINAL_INDEX_WRITES = 3  # at most, while other runs keep ending under them
+FINAL_INDEX_WRITES = 3  # tries at most: a write can fail, or a run can end under it
+
+
+@contextlib.contextmanager
+def interruptible(lock: threading.Lock) -> Iterable[None]:
+    """Hold lock, waiting in short turns: on Windows Ctrl+C cannot end an unlimited wait."""
+    held = False
+    try:
+        while not held:
+            held = lock.acquire(timeout=0.2)
+        yield
+    finally:
+        if held:
+            lock.release()
 
 
 class StateWriter:
@@ -2442,22 +2455,23 @@ class StateWriter:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
-        self.flush()
-        # Only here, once the writer thread is done with the run's state file.
-        self._write_final_index()
+        try:
+            self.flush()
+        finally:
+            # Only here, once the writer thread is done with the run's state file,
+            # and even if that last write failed: finish() left the file finished.
+            self._write_final_index()
 
     def flush(self) -> dict[str, Any]:
-        with self._write_lock:
+        with interruptible(self._write_lock):
             return self._flush()
 
     def _flush(self) -> dict[str, Any]:
         state = self.snapshot()
-        # atomic_write_json, not a fixed "<name>.json.tmp": the background
-        # writer thread and an explicit flush (a signal handler, set_port)
-        # can overlap. With one shared temp name, the first os.replace wins
-        # and the second raises FileNotFoundError on a temp file that no
-        # longer exists — which surfaced as a ~30% flake in the shutdown
-        # tests. mkstemp gives each writer its own file; last replace wins.
+        # atomic_write_json, not a fixed "<name>.json.tmp": two writers sharing one
+        # temp name made the second os.replace raise FileNotFoundError. mkstemp
+        # gives each write its own file; _write_lock keeps this process's writes
+        # in turn.
         atomic_write_json(self.path, state)
         if self.artifact.enabled:
             self._write_status_artifact_safe(state)
@@ -2616,7 +2630,7 @@ class StateWriter:
             # anything (Ringside) polling the state file right after the run ends.
             state = dict(state)
             state["report_ready"] = True
-            with self._write_lock:
+            with interruptible(self._write_lock):
                 self.report_written = True
                 atomic_write_json(self.path, state)
         except Exception as exc:
@@ -2680,19 +2694,17 @@ class StateWriter:
         except Exception as exc:
             print(f"artifact library reconcile error (non-fatal): {exc}", file=sys.stderr)
 
-    def _write_index_safe(
-        self, entries: list[dict[str, Any]] | None = None
-    ) -> list[dict[str, Any]] | None:
-        """Write the index, of entries if given; returns what it shows, or None."""
+    def _write_index_safe(self, entries: list[dict[str, Any]] | None = None) -> bool:
+        """Write the index, of entries if given; False if that failed."""
         try:
             if entries is None:
                 entries = scan_run_states(self.state_dir)
             html = self.artifact_renderer.render_artifact_index_html(entries)
             atomic_write_text(self.artifact.index_out, html)
-            return entries
+            return True
         except Exception as exc:
             print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
-            return None
+            return False
 
     def _refresh_index_in_background(self) -> None:
         # The index reads every run under state_dir, so nothing that writes this
@@ -2709,7 +2721,7 @@ class StateWriter:
             # This thread's CPU time, so neither waiting for the disk nor a busy
             # machine lengthens the pause.
             began = time.thread_time()
-            # Once the run is ending, finish() or stop() writes the index itself;
+            # Once the run is ending, stop() writes the index itself;
             # a write begun here could be cut off by the process exiting.
             if not (self.finished or self._stop.is_set()):
                 self._write_index_safe()
@@ -2720,27 +2732,21 @@ class StateWriter:
     def _write_final_index(self) -> None:
         if not self.artifact.enabled:
             return
-        # In short waits: on Windows a wait with no limit cannot be interrupted.
-        while not _INDEX_LOCK.acquire(timeout=0.2):
-            pass
-        try:
+        with interruptible(_INDEX_LOCK):
             # Another process ending now can write an index it scanned before this
             # run finished; this one can do the same to it. So look again after
             # writing: the last of the two to write then sees the other's end.
-            entries = self._write_index_safe()
-            for _ in range(FINAL_INDEX_WRITES - 1):
-                if entries is None:
-                    break
+            written = None
+            for _ in range(FINAL_INDEX_WRITES):
                 try:
                     latest = scan_run_states(self.state_dir)
                 except Exception as exc:
                     print(f"artifact render error (index, non-fatal): {exc}", file=sys.stderr)
+                    continue
+                if written is not None and settled_index_rows(latest) == settled_index_rows(written):
                     break
-                if settled_index_rows(latest) == settled_index_rows(entries):
-                    break
-                entries = self._write_index_safe(latest)
-        finally:
-            _INDEX_LOCK.release()
+                if self._write_index_safe(latest):
+                    written = latest
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
