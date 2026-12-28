@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import itertools
 import json
 import os
 import select
@@ -238,6 +239,55 @@ class OpenEngineActionTests(unittest.TestCase):
         controls.state()
         self.assertEqual(6, len(reads))  # and nothing was kept
 
+    def test_state_age_counts_from_the_start_of_the_read(self) -> None:
+        controls = ringer.OpenEngineControls()
+        clock = [100.0]
+        fake = FakeRunner()
+
+        def slow(argv, **kwargs):
+            clock[0] += 5
+            return fake(argv, **kwargs)
+
+        controls.runner = slow
+        with mock.patch.object(ringer.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(5, controls.state()["age_s"])
+            clock[0] += 3.25
+            self.assertEqual(8.25, controls.state()["age_s"])  # the kept answer
+        self.assertEqual(1, len(fake.calls))
+
+    def test_fresh_reads_that_waited_together_share_one_read(self) -> None:
+        controls = ringer.OpenEngineControls()
+        lock = controls._state_lock
+        arrived = threading.Semaphore(0)
+
+        class Seen:
+            def __enter__(self):
+                arrived.release()
+                return lock.__enter__()
+
+            def __exit__(self, *exc):
+                return lock.__exit__(*exc)
+
+        controls._state_lock = Seen()
+        fake = controls.runner = FakeRunner()
+        release = fake.hold = threading.Event()
+        ticks = itertools.count()
+        with mock.patch.object(ringer.time, "monotonic", lambda: float(next(ticks))):
+            threads = [threading.Thread(target=controls.state)]
+            threads[0].start()
+            self.addCleanup(release.set)
+            self.assertTrue(fake.entered.wait(5))
+            threads += [threading.Thread(target=controls.state, kwargs={"fresh": True}) for _ in range(4)]
+            for thread in threads[1:]:
+                thread.start()
+            for _ in threads:
+                self.assertTrue(arrived.acquire(timeout=5))
+            release.set()
+            for thread in threads:
+                thread.join(10)
+        # Not the read already under way when they asked, but one for all four.
+        self.assertEqual(2, len(fake.calls))
+
     @unittest.skipUnless(sys.platform == "win32", "needs Windows PowerShell")
     def test_real_powershell_reads_the_request_and_is_read_back(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -312,7 +362,10 @@ class OpenEngineRouteTests(unittest.TestCase):
     def get(self, path: str) -> dict:
         status, _, body = self.request("GET", path)
         self.assertEqual(200, status, path)
-        return json.loads(body)
+        answer = json.loads(body)
+        if path == "/api/oe/state":
+            self.assertGreaterEqual(answer.pop("age_s"), 0)
+        return answer
 
     def test_refused_requests_never_run_anything(self) -> None:
         refused = [  # (headers, body, status)
@@ -396,11 +449,14 @@ class OpenEngineRouteTests(unittest.TestCase):
         self.assertEqual(200, self.post(changes=changes)[0])
 
     def test_no_cors_for_a_preflight(self) -> None:
-        for origin in ("http://evil.test", "tauri://localhost", "null"):
-            with self.subTest(origin=origin):
-                status, headers, _ = self.request("OPTIONS", "/api/oe/action", {
+        for origin, (path, method, header) in itertools.product(
+            ("http://evil.test", "tauri://localhost", "null"),
+            (("/api/oe/action", "POST", "content-type"), ("/api/oe/state", "GET", "x-ringside-fresh")),
+        ):
+            with self.subTest(origin=origin, path=path):
+                status, headers, _ = self.request("OPTIONS", path, {
                     "Host": f"127.0.0.1:{self.port}", "Origin": origin,
-                    "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type",
+                    "Access-Control-Request-Method": method, "Access-Control-Request-Headers": header,
                 })
                 self.assertGreaterEqual(status, 400)
                 self.assertFalse([name for name in headers if name.lower().startswith("access-control-")])
@@ -436,20 +492,16 @@ class OpenEngineRouteTests(unittest.TestCase):
             self.get("/api/oe/state")
         self.assertEqual(2, len(self.runner.calls))
 
-    def test_a_snapshot_written_since_the_read_drops_the_cached_state(self) -> None:
-        self.lane_status.write_text("{}", encoding="utf-8")
-        for offset, reads in ((-60, 1), (60, 2)):
-            self.get("/api/oe/state")
-            stamp = time.time() + offset
-            os.utime(self.lane_status, (stamp, stamp))
-            self.get("/api/oe/state")
-            self.assertEqual(reads, len(self.runner.calls))
-
-    def test_a_reload_of_the_state_is_read_again(self) -> None:
-        headers = {"Host": f"127.0.0.1:{self.port}", "Cache-Control": "max-age=0"}
+    def test_only_the_dashboards_own_header_skips_the_cache(self) -> None:
         self.get("/api/oe/state")
-        self.assertEqual(200, self.request("GET", "/api/oe/state", headers)[0])
-        self.assertEqual(2, len(self.runner.calls))
+        # A browser adds the first two by itself for any page's cross-site GET.
+        for name, value, reads in (
+            ("Cache-Control", "max-age=0", 1), ("Cache-Control", "no-cache", 1), ("X-Ringside-Fresh", "1", 2),
+        ):
+            with self.subTest(header=name, value=value):
+                headers = {"Host": f"127.0.0.1:{self.port}", name: value}
+                self.assertEqual(200, self.request("GET", "/api/oe/state", headers)[0])
+                self.assertEqual(reads, len(self.runner.calls))
 
     def test_a_slow_state_read_does_not_make_an_action_busy(self) -> None:
         release, thread, read = self.held(lambda: self.get("/api/oe/state"))

@@ -1161,15 +1161,21 @@
       const said = [...new Set([limitNote, pauseNote])].map(noteLine).join("");
       return `<li class="oe-lane state-${tone}"><span class="lane-engine">${esc(name || "?")}</span><div class="oe-doing">${lines.map((line) => `<p class="lane-detail">${line}</p>`).join("")}</div><span class="oe-limit">${limit}</span><span class="oe-action">${button}</span>${said}${actionNote(`oe:max:${name}`)}${actionNote(`oe:pause:${name}`)}</li>`;
     }
-    // A damaged pauses file stops every launch; damaged limits do not. An error
-    // with an empty command is about a file that reads fine again.
-    const pausesDamaged = (m) =>
-      m.applied?.pauses_unreadable === true ||
-      m.errors.some((e) => fileOf(e) === "pauses" && e.command !== "");
-    // Why the scheduler is holding new work back, or "".
+    // An entry can also be about a hold left over from a file that is fine again,
+    // which only its text says.
+    const pausesDamaged = (errors) =>
+      objects(errors).some(
+        (e) => fileOf(e) === "pauses" && !/reads fine/.test(e.message),
+      );
+    // Why the scheduler is holding new work back, or "". A damaged pauses file
+    // stops every launch; damaged limits do not.
     const holdText = (m) =>
       String(m.applied?.hold || "") ||
-      (pausesDamaged(m) ? "the paused lanes file cannot be read" : "");
+      (pausesDamaged(m.errors)
+        ? "the paused lanes file cannot be read"
+        : m.applied?.pauses_unreadable === true
+          ? "the paused lanes file could not be read at the last check"
+          : "");
     function queueBar(m) {
       const word = m.queue
         ? "paused"
@@ -1335,13 +1341,12 @@
     // cache.
     async function readState(fresh = false) {
       const before = actions;
-      const at = Date.now();
       try {
         const answer = await request(
           "/api/oe/state",
           "json",
           ACTION_TIMEOUT_MS,
-          fresh ? { "Cache-Control": "max-age=0" } : null,
+          fresh ? { "X-Ringside-Fresh": "1" } : null,
         );
         // An action started since: this answer may be from before it.
         if (before !== actions) return;
@@ -1350,6 +1355,8 @@
             new Error(answer?.error?.message || "no answer"),
             { code: answer?.error?.code },
           );
+        // From when the read started: a snapshot from after that is newer.
+        const at = Date.now() - (Number(answer.age_s) || 0) * 1000;
         confirmed = { state: answer.state, at };
         unsure = false;
         readError = "";
@@ -1490,66 +1497,77 @@
       };
       await liftPause("", seen, key, "queue.resume", {});
     }
-    // The pause in Open Engine's answer, on a lane or (no name) the queue.
+    // The pause in Open Engine's answer, on a lane or (no name) the queue: null
+    // when there is none, undefined when the answer cannot tell.
     function pauseIn(answer, name) {
       if (name) {
-        const pause = objects(answer.lanes).find((l) => l.lane === name)?.pause;
-        return pause
-          ? { reason: pause.reason || "", since: pause.at }
+        const lane = objects(answer.lanes).find((l) => l.lane === name);
+        if (!lane || pausesDamaged(answer.errors)) return undefined;
+        return lane.pause
+          ? { reason: lane.pause.reason || "", since: lane.pause.at }
           : null;
       }
       const queue = answer.queue;
-      return queue?.paused
-        ? { reason: queue.reason || "", since: queue.at }
+      if (!queue) return undefined;
+      return queue.paused
+        ? {
+            reason: queue.reason || "",
+            since: queue.at,
+            corrupt: queue.corrupt === true,
+          }
         : null;
     }
     const second = (time) => Math.floor(Date.parse(time) / 1000) || 0;
     // seen is the pause on screen, or undefined when it could not be read.
     async function liftPause(name, seen, key, action, args) {
       // A pause known to have no reason has nothing to ask about.
-      if (seen && !seen.reason && !seen.corrupt) {
-        await act(action, args, key);
-        return;
-      }
-      for (let shownPause = seen; ; ) {
-        const why = shownPause?.reason
-          ? `It was paused: ${shownPause.reason}`
-          : !shownPause || shownPause.corrupt
-            ? "The reason it was paused could not be read."
-            : "It is now paused with no reason given.";
-        const answer = await askAt(key, {
-          title: name ? `Resume ${name}?` : "Resume the queue?",
-          message: why,
-          ok: name ? "Resume" : "Resume queue",
-        });
-        if (answer === null) return;
-        // It may have changed while the question was open: read it again.
+      let quiet = Boolean(seen) && !seen.reason && !seen.corrupt;
+      for (let shownPause = seen; ; quiet = false) {
+        const unread = !shownPause || shownPause.corrupt;
+        if (!quiet) {
+          const answer = await askAt(key, {
+            title: name ? `Resume ${name}?` : "Resume the queue?",
+            message: shownPause?.reason
+              ? `It was paused: ${shownPause.reason}`
+              : unread
+                ? "The reason it was paused could not be read."
+                : "It is now paused with no reason given.",
+            ok: name ? "Resume" : "Resume queue",
+          });
+          if (answer === null) return;
+        }
+        // It may have changed since it was shown: read it again.
         busy = true;
         actions++;
         note = { key, at: Date.now(), text: "Reading the pause again…" };
         render(true);
         const failed = await readState(true);
         busy = false;
-        const now = !failed && pauseIn(confirmed.state, name);
-        const changed =
-          now &&
-          (now.reason !== (shownPause?.reason ?? "") ||
-            (Boolean(shownPause?.since) &&
-              second(shownPause.since) !== second(now.since)));
-        note = null;
-        if (failed || !now)
-          note = {
-            key,
-            error: Boolean(failed),
-            at: Date.now(),
-            text: failed
-              ? `The pause could not be read again, so nothing was sent: ${failed.message}`
-              : "It is not paused, so nothing was sent.",
-          };
+        const now = failed ? undefined : pauseIn(confirmed.state, name);
+        // Unknown is sent once the question has said so, or it could never be
+        // lifted here. For a lane Open Engine has the file and answers itself.
+        const send =
+          now === undefined
+            ? unread || Boolean(name && !failed)
+            : now &&
+              now.reason === (shownPause?.reason ?? "") &&
+              (unread ||
+                (!now.corrupt &&
+                  (quiet ||
+                    !shownPause.since ||
+                    second(shownPause.since) === second(now.since))));
+        note =
+          now === null
+            ? {
+                key,
+                at: Date.now(),
+                text: "It is not paused, so nothing was sent.",
+              }
+            : null;
         render(true);
-        if (now && !changed) break;
+        if (send) break;
         refocus(key);
-        if (!now) return;
+        if (now === null) return;
         shownPause = now;
       }
       await act(action, args, key);

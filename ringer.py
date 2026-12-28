@@ -5800,7 +5800,7 @@ class OpenEngineControls:
         # Moves when an action starts and again when it ends; a state read that
         # saw another number is out of date.
         self._generation = 0
-        # Generation, monotonic age, wall-clock start of the read, answer.
+        # Generation, monotonic start and end of the read, answer.
         self._cached: tuple[int, float, float, dict[str, Any]] | None = None
 
     def act(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
@@ -5815,32 +5815,26 @@ class OpenEngineControls:
             self._action_lock.release()
 
     def state(self, *, fresh: bool = False) -> dict[str, Any]:
+        """Open Engine's state; age_s is how long ago the read of it started.
+
+        A fresh answer comes from a read that started after this call."""
+        asked = time.monotonic()
         with self._state_lock:
-            if self._cached is not None and not fresh:
-                cached_generation, read_at, started, answer = self._cached
-                if (
-                    cached_generation == self._generation
-                    and time.monotonic() - read_at < OPEN_ENGINE_STATE_CACHE_S
-                    # The page lets an answer override an older snapshot.
-                    and not lane_status_written_since(started)
-                ):
-                    return answer
+            if self._cached is not None:
+                cached_generation, started, ended, answer = self._cached
+                usable = started > asked if fresh else time.monotonic() - ended < OPEN_ENGINE_STATE_CACHE_S
+                if usable and cached_generation == self._generation:
+                    return {**answer, "age_s": time.monotonic() - started}
             # An action that starts or ends during a read makes it old: read again.
             for _ in range(OPEN_ENGINE_STATE_TRIES):
                 generation = self._generation
-                started = time.time()
+                started = time.monotonic()
                 answer = run_open_engine_action("state", {}, runner=self.runner)
                 if generation == self._generation:
-                    self._cached = (generation, time.monotonic(), started, answer)
-                    return answer
+                    ended = time.monotonic()
+                    self._cached = (generation, started, ended, answer)
+                    return {**answer, "age_s": ended - started}
             return open_engine_error("busy", "Open Engine kept changing while its state was read; try again.")
-
-
-def lane_status_written_since(moment: float) -> bool:
-    try:
-        return OPEN_ENGINE_LANE_STATUS_PATH.stat().st_mtime > moment
-    except OSError:
-        return False
 
 
 def read_open_engine_tick(lock_path: Path, *, probe: Any = None) -> dict[str, Any]:
@@ -6383,8 +6377,10 @@ class PersistentHudServer:
                     })
                     return
                 if path == "/api/oe/state":
-                    # The page asks this way before it lifts a pause.
-                    fresh = self.headers.get("Cache-Control") == "max-age=0"
+                    # The page asks this way before it lifts a pause. A header that
+                    # needs a preflight, which is never granted: no other page's
+                    # GETs can start a process each.
+                    fresh = self.headers.get("X-Ringside-Fresh") == "1"
                     send_json_response(self, server_ref.open_engine.state(fresh=fresh))
                     return
                 if path == "/api/models":
