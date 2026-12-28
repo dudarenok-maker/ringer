@@ -900,12 +900,40 @@
       engHead.hidden = true;
       engTable.hidden = true;
     }
+    // An engine that only handed off its last runs is worth seeing, not counting.
+    // An older doctor sends no flag_kind: everything it flags is failing.
+    const isHandoff = (e) => e.flag_kind === "handoff";
+    const isFailing = (e) => e.flagged && !isHandoff(e);
+    const errorsOf = (data) =>
+      Array.isArray(data.errors) ? data.errors.filter((e) => e) : [];
+    // What the doctor could not check, then the tickets it did find.
+    function renderFindings(data) {
+      const errors = errorsOf(data).map(
+        (e) =>
+          `<tr><td colspan="5" class="health-error">${e.issue ? `#${esc(e.issue)}: ` : ""}${esc(e.reason)}</td></tr>`,
+      );
+      const tickets = data.tickets.map(
+        (t) =>
+          `<tr class="${data.partial ? "health-row-partial" : ""}"><td>#${esc(t.number)}</td><td>${esc(t.severity)}</td><td>${esc(t.kind)}</td><td>${esc(t.evidence)}</td><td>${esc(t.fix)}</td></tr>`,
+      );
+      if (!tickets.length) {
+        const none = errors.length
+          ? "no open findings in what could be checked"
+          : "no open findings";
+        tickets.push(
+          `<tr><td colspan="5" class="health-empty">${none}</td></tr>`,
+        );
+      }
+      table.hidden = false;
+      tbody.innerHTML = [...errors, ...tickets].join("");
+    }
     function renderEngines(engines) {
       const known = Array.isArray(engines) ? engines.filter((e) => e) : [];
-      // Flagged engines first, and highlighted: they are the finding.
+      // Failing engines first, then hand-offs: they are the finding.
       const ordered = [
-        ...known.filter((e) => e.flagged),
-        ...known.filter((e) => !e.flagged),
+        ...known.filter(isFailing),
+        ...known.filter(isHandoff),
+        ...known.filter((e) => !isFailing(e) && !isHandoff(e)),
       ];
       engBody.innerHTML = ordered
         .map((e) => {
@@ -915,7 +943,13 @@
               : `${e.rate}% (${e.ok}/${e.recent})`;
           // Excluded launches are why a low count is honest; keep them visible.
           if (e.credit_dead) rate += ` [${e.credit_dead} credit-dead excluded]`;
-          return `<tr class="${e.flagged ? "health-row-flagged" : ""}"><td>${esc(e.engine)}</td><td>${esc(rate)}</td><td>${esc(e.span_hrs)}h</td><td>${esc(e.advice)}</td></tr>`;
+          const tone = isHandoff(e)
+            ? "health-row-handoff"
+            : isFailing(e)
+              ? "health-row-flagged"
+              : "";
+          const note = isHandoff(e) ? "handed off its last 3 runs" : e.advice;
+          return `<tr class="${tone}"><td>${esc(e.engine)}</td><td>${esc(rate)}</td><td>${esc(e.span_hrs)}h</td><td>${esc(note)}</td></tr>`;
         })
         .join("");
       engHead.hidden = !ordered.length;
@@ -927,18 +961,19 @@
       badge.textContent = "?";
       badge.classList.add("is-visible", "is-unknown");
     }
-    function updateBadge(tickets, engines, partial) {
-      const flagged = Array.isArray(engines)
-        ? engines.filter((e) => e && e.flagged)
+    function updateBadge(data) {
+      const failing = Array.isArray(data.engines)
+        ? data.engines.filter((e) => e && isFailing(e))
         : [];
-      const count = tickets.length + flagged.length;
+      const count = data.tickets.length + failing.length;
+      const partial = data.partial || errorsOf(data).length > 0;
       badge.classList.remove("is-unknown");
       if (count > 0) {
         badge.textContent = partial ? `${count}+` : String(count);
         badge.classList.add("is-visible");
       } else if (partial) setBadgeUnknown();
       else badge.classList.remove("is-visible");
-      return flagged;
+      return failing;
     }
 
     closeBtn.addEventListener("click", () => dialog.close());
@@ -988,15 +1023,8 @@
           showRow(data.error);
           setBadgeUnknown();
         } else if (Array.isArray(data?.tickets)) {
-          updateBadge(data.tickets, data.engines, data.partial);
-          if (!data.tickets.length) showRow("no open findings");
-          else
-            tbody.innerHTML = data.tickets
-              .map(
-                (t) =>
-                  `<tr class="${data.partial ? "health-row-partial" : ""}"><td>#${esc(t.number)}</td><td>${esc(t.severity)}</td><td>${esc(t.kind)}</td><td>${esc(t.evidence)}</td><td>${esc(t.fix)}</td></tr>`,
-              )
-              .join("");
+          updateBadge(data);
+          renderFindings(data);
           renderEngines(data.engines);
         } else {
           showRow("unrecognized response from /api/oe-health");
@@ -1021,23 +1049,23 @@
         setBadgeUnknown();
         return;
       }
-      const flagged = updateBadge(data.tickets, data.engines, data.partial);
+      const failing = updateBadge(data);
       // Notify only when the findings change. `partial` stays out of the
       // signature: it flaps on its own and would re-notify for one finding.
       const signature = JSON.stringify({
         t: data.tickets.map((t) => t.number).sort(),
-        e: flagged.map((e) => e.engine).sort(),
+        e: failing.map((e) => e.engine).sort(),
       });
       if (
         notifySignature !== null &&
         signature !== notifySignature &&
-        data.tickets.length + flagged.length > 0 &&
+        data.tickets.length + failing.length > 0 &&
         typeof Notification !== "undefined" &&
         Notification.permission === "granted"
       ) {
         try {
           new Notification("Open Engine needs a look", {
-            body: `${data.tickets.length} stuck ticket(s), ${flagged.length} flagged engine(s)${data.partial ? " (partial - some findings may be missing)" : ""}`,
+            body: `${data.tickets.length} stuck ticket(s), ${failing.length} flagged engine(s)${data.partial ? " (partial - some findings may be missing)" : ""}`,
           });
         } catch (_) {}
       }

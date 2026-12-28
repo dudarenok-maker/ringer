@@ -1096,3 +1096,10 @@ dialog p {
   color: var(--red);
   font-weight: 600;
 }
+.health-row-handoff {
+  color: var(--amber);
+  font-weight: 600;
+}
+.health-error {
+  color: var(--red);
+}

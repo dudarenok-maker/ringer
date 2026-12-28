@@ -42,7 +42,7 @@ from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 # ringer_pid.py and ringer_activity.py are sibling modules; -I, -P, PYTHONSAFEPATH and by-path loaders
 # do not put this file's directory on sys.path, so do it explicitly.
@@ -133,6 +133,10 @@ OPEN_ENGINE_LANE_STATUS_PATH = Path(
     os.environ.get(f"{ENV_VAR_PREFIX}_OPEN_ENGINE_LANE_STATUS")
     or (Path.home() / ".open-engine" / "lane-status.json")
 )
+# The Open Engine checkout whose doctor the health window runs, and the
+# repository it is asked about.
+OPEN_ENGINE_HOME = Path(os.environ.get(f"{ENV_VAR_PREFIX}_OPEN_ENGINE_HOME") or "C:/Claude/open-engine")
+OPEN_ENGINE_REPO = "dudarenok-maker/Castwright"
 MINIMAL_DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>ringer dashboard</title></head>
@@ -5646,6 +5650,21 @@ def inject_models_tab_into_ringside_html(html: str) -> str:
 _OE_HEALTH_LOCK = threading.Lock()
 
 
+def open_engine_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for an Open Engine command.
+
+    A dashboard started from PowerShell 7 hands down a PSModulePath under which
+    Windows PowerShell cannot load its own modules, and one started inside a
+    lane hands down that lane's OE_* variables. Only OE_HOME is meant to pass."""
+    env = {}
+    for name, value in (os.environ if environ is None else environ).items():
+        upper = name.upper()
+        if upper == "PSMODULEPATH" or (upper.startswith("OE_") and upper != "OE_HOME"):
+            continue
+        env[name] = value
+    return env
+
+
 def read_open_engine_doctor_health(
     oe_home: Path,
     repo: str,
@@ -5669,6 +5688,7 @@ def read_open_engine_doctor_health(
             # returns normally with stdout=None and returncode=0, and a
             # successful run gets reported as "produced no parseable output".
             encoding="utf-8", errors="replace",
+            env=open_engine_env(),
         )
     except subprocess.TimeoutExpired:
         # subprocess.TimeoutExpired's own __str__ embeds the full argv,
@@ -6140,8 +6160,8 @@ class PersistentHudServer:
                             send_json_response(
                                 self,
                                 read_open_engine_doctor_health(
-                                    oe_home=Path("C:/Claude/open-engine"),
-                                    repo="dudarenok-maker/Castwright",
+                                    oe_home=OPEN_ENGINE_HOME,
+                                    repo=OPEN_ENGINE_REPO,
                                 ),
                             )
                         finally:
