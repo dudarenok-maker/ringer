@@ -72,6 +72,18 @@ class ExclusiveBindTests(unittest.TestCase):
         self.assertEqual(server.server_address[1], server.server_port)
         self.assertNotEqual(0, server.server_port)
 
+    def test_a_burst_of_connections_is_not_refused(self) -> None:
+        # Nothing accepts here, so every connection stays in the listen queue. A
+        # full one refuses the next or lets it time out.
+        server = ReusableThreadingHTTPServer(("127.0.0.1", 0), ringer.BaseHTTPRequestHandler)
+        self.addCleanup(server.server_close)
+        for number in range(1, 61):
+            try:
+                conn = socket.create_connection(server.server_address, timeout=2)
+            except OSError as exc:
+                self.fail(f"connection {number} of 60: {exc!r}")
+            self.addCleanup(conn.close)
+
     @unittest.skipUnless(sys.platform == "win32", "SO_REUSEADDR double-bind is Windows-specific")
     def test_windows_uses_exclusive_addr_not_reuse_addr(self) -> None:
         self.assertFalse(ReusableThreadingHTTPServer.allow_reuse_address)

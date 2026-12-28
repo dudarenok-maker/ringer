@@ -6245,6 +6245,9 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     # LISTENING, so every missed liveness probe stacked another HUD on :8700.
     # Windows gets an exclusive bind instead.
     allow_reuse_address = sys.platform != "win32"
+    # The default of 5 fills up when any web page sends a burst of requests, and
+    # the operator's button press is then refused.
+    request_queue_size = 128
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
