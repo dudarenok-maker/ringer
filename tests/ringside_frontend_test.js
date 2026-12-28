@@ -76,6 +76,7 @@ function environment(payload, native = false, globals = {}) {
     timers = [],
     calls = [],
     posts = [],
+    delays = [],
     timeouts = [];
   const el = (id) => {
     if (!elements.has(id)) elements.set(id, new Element());
@@ -120,6 +121,8 @@ function environment(payload, native = false, globals = {}) {
       URL,
       localStorage: { getItem: () => null, setItem() {} },
       setInterval: (fn, ms) => timers.push({ fn, ms }),
+      // Held until wait() says the time has passed.
+      setTimeout: (fn, ms) => delays.push({ fn, ms }),
       // Stands in for the browser's: expire() below is the clock running out.
       AbortSignal: {
         timeout: (ms) => {
@@ -180,6 +183,19 @@ function environment(payload, native = false, globals = {}) {
       docEvents.click({ target: { closest: () => ({ dataset }) } }),
     // A picker drawn as HTML: the page hears it on the document, like a click.
     pick: (dataset, value) => docEvents.change({ target: { dataset, value } }),
+    // True when the page stopped the browser acting on the key.
+    key: (target, key, mods) => {
+      let prevented = false;
+      const preventDefault = () => (prevented = true);
+      docEvents.keydown({ target, key, preventDefault, ...mods });
+      return prevented;
+    },
+    wait: async (ms) => {
+      const due = delays.filter((d) => d.ms === ms);
+      assert.ok(due.length, `nothing waits ${ms} ms`);
+      due.forEach((d) => delays.splice(delays.indexOf(d), 1)[0].fn());
+      await settle();
+    },
     input: (id, value) => el(id).events.input({ target: { value } }),
     change: (id, value) => el(id).events.change({ target: { value } }),
     nativeRuns: (value = payload["/api/runs"]) => applyNative(value),
@@ -1456,6 +1472,12 @@ function controlsFixture(change = () => {}) {
       pause: row.operator_pause,
       max: row.max,
     });
+    if (row.park_kind)
+      state.lanes[i].park = {
+        kind: row.park_kind,
+        until: row.paused_until,
+        reason: row.park_reason,
+      };
   });
   const queue = lanes.queue_paused;
   state.queue = {
@@ -1885,7 +1907,8 @@ async function controlAvailability() {
       payload["/api/lanes"] = missing;
     });
     await bare.poll();
-    assert.equal(bare.stateReads(), 1);
+    // Read again at each poll: nothing else says what changed.
+    assert.equal(bare.stateReads(), 2);
     assert.match(bare.lane("cline-glm"), />Resume<\/button>/);
     assert.match(bare.html(), /Queue: <strong>running<\/strong>/);
     assert.match(bare.html(), /No status snapshot/);
@@ -2013,6 +2036,281 @@ async function controlErrors() {
   });
   assert.doesNotMatch(hostile.html(), /<img/);
   assert.match(hostile.html(), /paused by you: &lt;img src=x&gt;/);
+  assert.match(hostile.html(), />out of credit[^<]*: &lt;img src=x&gt;/);
+}
+
+// Stepping a closed picker would save at every key press on Windows.
+async function pickerKeys() {
+  const { env } = await controlsPage();
+  const closed = () => false;
+  const picker = { dataset: { oeMax: "claude" }, matches: closed };
+  for (const key of [
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "4",
+    "r",
+  ])
+    assert.equal(env.key(picker, key), true, `${key} steps a closed picker`);
+  for (const key of ["Tab", "Enter", " ", "Escape", "F5"])
+    assert.equal(env.key(picker, key), false, `${key} was swallowed`);
+  assert.equal(env.key(picker, "ArrowDown", { altKey: true }), false);
+  assert.equal(env.key(picker, "r", { ctrlKey: true }), false);
+  assert.equal(env.key(picker, "ArrowLeft", { metaKey: true }), false);
+  const opened = { ...picker, matches: (s) => s === ":open" };
+  assert.equal(env.key(opened, "ArrowDown"), false);
+  assert.equal(env.key({ dataset: {} }, "ArrowDown"), false);
+  // A browser without :open sends the page no keys from an open list.
+  const older = {
+    ...picker,
+    matches: () => {
+      throw new Error("unknown selector");
+    },
+  };
+  assert.equal(env.key(older, "ArrowDown"), true);
+}
+
+async function lostSnapshot() {
+  const page = await controlsPage();
+  const answer = (queue) => {
+    const state = structuredClone(page.state);
+    state.queue = queue;
+    return { v: 1, ok: true, state };
+  };
+  const word = () => page.html().match(/Queue: <strong>([^<]*)</)[1];
+  page.payload["/api/lanes"] = { generated_utc: null, lanes: [] };
+  page.payload["/api/oe/state"] = answer({ paused: true, reason: "cli" });
+  await page.poll();
+  assert.equal(word(), "paused");
+  page.payload["/api/oe/state"] = answer({ paused: false });
+  await page.poll();
+  assert.equal(word(), "running");
+  // A failed read is not repeated at every poll, and is owned up to.
+  page.payload["/api/oe/state"] = {
+    v: 1,
+    ok: false,
+    error: { code: "internal", message: "went <away>" },
+  };
+  await page.poll();
+  const reads = page.stateReads();
+  await page.poll();
+  await page.poll();
+  assert.equal(page.stateReads(), reads);
+  assert.match(page.html(), /not answered since: went &lt;away&gt;/);
+}
+
+async function automaticParks() {
+  const parked = async (extra, pause = null) => {
+    const page = await controlsPage(({ lanes }) => {
+      Object.assign(lanes.lanes[3], {
+        park_reason: "WHY",
+        paused_until: later,
+        operator_pause: pause,
+        ...extra,
+      });
+    });
+    return page.lane("cline-qwen-cloud");
+  };
+  for (const [kind, words] of [
+    ["credit", "out of credit"],
+    ["overload", "overloaded"],
+    ["auth", "signed out"],
+    ["retired", "model retired"],
+    ["fastfail", "failing to start"],
+    ["manual", "unavailable"],
+    ["constructor", "unavailable"],
+  ])
+    assert.match(
+      await parked({ park_kind: kind }),
+      new RegExp(`>${words} until [A-Z][a-z]{2} \\d+, \\d\\d:\\d\\d: WHY<`),
+      kind,
+    );
+  const forever = "2099-01-01T00:00:00Z";
+  assert.match(
+    await parked({ park_kind: "credit", paused_until: forever }),
+    />out of credit: WHY</,
+  );
+  const pause = { reason: "mine", by: "mike", at: ago(1) };
+  const both = await parked({ park_kind: "credit" }, pause);
+  assert.match(both, />paused by you: mine</);
+  assert.match(both, />out of credit until [^<]*: WHY</);
+  assert.match(
+    await parked({ park_kind: "manual" }, pause),
+    />unavailable until [^<]*: WHY</,
+  );
+  // The pause itself also reads as held by hand until 2099: say it once.
+  for (const park_reason of [null, "mine"]) {
+    const own = await parked(
+      { park_kind: "manual", paused_until: forever, park_reason },
+      pause,
+    );
+    assert.doesNotMatch(own, /unavailable/);
+  }
+}
+
+async function schedulerState() {
+  const holding = await controlsPage(({ applied }) => {
+    applied.hold = "cannot read <lanes>";
+  });
+  assert.match(holding.html(), /Queue: <strong>holding new work<\/strong>/);
+  assert.match(
+    holding.html(),
+    /Open Engine is holding new work: cannot read &lt;lanes&gt;/,
+  );
+  const paused = await controlsPage(({ applied, lanes }) => {
+    applied.hold = "why";
+    lanes.queue_paused = { paused_at: ago(1), reason: "r" };
+  });
+  assert.match(paused.html(), /Queue: <strong>paused<\/strong>/);
+  assert.match(paused.html(), /holding new work: why/);
+
+  // A live check that did not write the file is not using what it says.
+  const notes = (page, name) =>
+    page.lane(name).match(/<p class="oe-note">[^<]*/g) || [];
+  for (const [started, expected] of [
+    [ago(10), "the running check is on older code"],
+    [ago(1), "applies at the next check"],
+  ]) {
+    const other = await controlsPage(({ tick }) =>
+      Object.assign(tick, { pid: 999, started }),
+    );
+    for (const name of ["claude", "cline-glm"])
+      same(notes(other, name), [`<p class="oe-note">${expected}`]);
+  }
+
+  const stuck = await controlsPage(({ lanes }) => {
+    Object.assign(lanes.lanes[0], {
+      state: "stuck",
+      active: "stuck",
+      active_minutes: 90,
+      operator_pause: { reason: "", by: "m", at: ago(1) },
+    });
+  });
+  assert.match(stuck.lane("claude"), /^state-stuck"/);
+  assert.match(
+    stuck.lane("claude"),
+    />paused - stuck <a[^>]*>#6500<\/a> #6510 for 90m</,
+  );
+
+  const odd = await controlsPage(({ applied }) => (applied.paused = {}));
+  assert.equal((odd.html().match(/<li class="oe-lane /g) || []).length, 5);
+}
+
+async function lostAnswers() {
+  const enabled = (page) => {
+    const tags = controlTags(page.lane("claude"));
+    return tags.map((tag) => `${tag.split(" ")[0]}${/ disabled/.test(tag)}`);
+  };
+  // A state read that never answers does not hold the controls.
+  const reply = held();
+  const hung = await controlsPage();
+  hung.payload["POST /api/oe/action"] = new Error("reset");
+  hung.payload["/api/oe/state"] = reply.promise;
+  await hung.pick({ oeMax: "claude" }, "3");
+  same(enabled(hung), ["<selecttrue", "<buttontrue"]);
+  hung.env.expire();
+  await settle();
+  same(enabled(hung), ["<selecttrue", "<buttonfalse"]);
+
+  // A busy re-read gets one quick retry, and the pickers stay, disabled.
+  const busyAnswer = {
+    v: 1,
+    ok: false,
+    error: { code: "busy", message: "busy" },
+  };
+  for (const second of ["ok", "busy"]) {
+    const page = await controlsPage();
+    const after = structuredClone(page.state);
+    after.lanes[0].max = 7;
+    page.payload["POST /api/oe/action"] = {
+      v: 1,
+      ok: false,
+      error: { code: "unknown_result", message: "no idea" },
+    };
+    page.payload["/api/oe/state"] = busyAnswer;
+    await page.pick({ oeMax: "claude" }, "7");
+    assert.equal(page.stateReads(), 2);
+    same(enabled(page), ["<selecttrue", "<buttontrue"]);
+    if (second === "ok")
+      page.payload["/api/oe/state"] = { v: 1, ok: true, state: after };
+    await page.env.wait(2000);
+    assert.equal(page.stateReads(), 3);
+    await page.poll();
+    assert.equal(page.stateReads(), 3);
+    same(enabled(page), [
+      second === "ok" ? "<selectfalse" : "<selecttrue",
+      "<buttonfalse",
+    ]);
+    if (second === "ok")
+      assert.match(page.lane("claude"), /<option value="7" selected>7</);
+  }
+
+  const internal = await controlsPage(({ payload }) => {
+    payload["POST /api/oe/action"] = {
+      v: 1,
+      ok: false,
+      error: { code: "internal", message: "no readable answer" },
+    };
+  });
+  await internal.pick({ oeMax: "claude" }, "3");
+  assert.equal(internal.stateReads(), 2);
+  assert.match(
+    internal.lane("claude"),
+    />no readable answer - the result is unknown</,
+  );
+}
+
+async function resetsAndNotes() {
+  const broken = {
+    file: "lane-pauses.json",
+    message: "unreadable",
+    command: "oe controls reset pauses",
+  };
+  const page = await controlsPage(
+    ({ lanes }) => (lanes.controls_error = [broken]),
+  );
+  let focused = 0;
+  page.env.el("oe-dialog-cancel").focus = () => focused++;
+  const fixed = structuredClone(page.state);
+  fixed.errors = [];
+  page.payload["POST /api/oe/action"] = {
+    v: 1,
+    ok: false,
+    error: { code: "needs_confirm", message: "m", lanes: "claude" },
+  };
+  await page.click({ oe: "reset", file: "pauses" });
+  assert.match(page.env.el("oe-dialog-message").textContent, /Lanes: claude$/);
+  assert.equal(focused, 1, "Cancel is not focused");
+  page.payload["POST /api/oe/action"] = {
+    v: 1,
+    ok: true,
+    message: "pauses reset",
+    state: fixed,
+  };
+  await page.answer("ok");
+  assert.doesNotMatch(page.html(), /oe-error/);
+  assert.match(page.html(), /class="oe-note done"[^>]*>pauses reset</);
+  // Other dialogs keep their usual focus.
+  await page.click({ oe: "pause", lane: "claude" });
+  assert.equal(focused, 1);
+  await page.answer("cancel");
+
+  // An error goes away when the same control next succeeds.
+  page.payload["POST /api/oe/action"] = {
+    v: 1,
+    ok: false,
+    error: { code: "busy", message: "try later" },
+  };
+  await page.pick({ oeMax: "claude" }, "3");
+  assert.match(page.lane("claude"), />try later</);
+  page.payload["POST /api/oe/action"] = { v: 1, ok: true, state: fixed };
+  await page.pick({ oeMax: "claude" }, "3");
+  assert.doesNotMatch(page.html(), /try later/);
 }
 
 (async () => {
@@ -2028,6 +2326,12 @@ async function controlErrors() {
   await controlAvailability();
   await framedPage();
   await controlErrors();
+  await pickerKeys();
+  await lostSnapshot();
+  await automaticParks();
+  await schedulerState();
+  await lostAnswers();
+  await resetsAndNotes();
   const env = environment(data);
   await settle();
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);

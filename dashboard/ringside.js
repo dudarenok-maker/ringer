@@ -750,6 +750,14 @@
     // Longer than the server's own limit on an action.
     const ACTION_TIMEOUT_MS = 30000;
     const STATE_RETRY_MS = 60000;
+    const BUSY_RETRY_MS = 2000;
+    const PARK_WORDS = {
+      credit: "out of credit",
+      overload: "overloaded",
+      auth: "signed out",
+      retired: "model retired",
+      fastfail: "failing to start",
+    };
     const DONE_NOTE_MS = 60000;
     const MONTHS = [
       "Jan",
@@ -785,6 +793,7 @@
     let reading = false;
     let readError = "";
     let readFailedAt = 0;
+    let unsure = false; // an action's result is unknown and not yet re-read
 
     const offered = (feature) => !bridge && state.features.includes(feature);
     // A framing page could trick a click, so a framed page gets no control.
@@ -899,17 +908,21 @@
 
     // Empty once the scheduler uses what was asked for.
     function appliedNote(asked, applied, tick, now) {
-      if (applied && applied.value === asked) return "";
       const waiting = "applies at the next check";
-      if (!applied || !tick?.running) return waiting;
+      if (!applied) return waiting;
+      const matches = applied.value === asked;
+      if (!tick?.running) return matches ? "" : waiting;
       const started = Date.parse(tick.started);
       const sameTick =
         applied.pid === tick.pid &&
         Math.abs(Date.parse(applied.tick_started_utc) - started) <= 1000;
-      if (sameTick)
+      if (sameTick) {
+        if (matches) return "";
         return typeof asked === "number" && typeof applied.value === "number"
           ? `asked ${asked}, using ${applied.value}`
           : waiting;
+      }
+      // Another process is running now: the file's values are not its values.
       return now - started > OLD_CODE_AFTER_MS
         ? "the running check is on older code"
         : waiting;
@@ -928,7 +941,9 @@
         rows.length &&
         confirmed &&
         generated >= Math.floor(confirmed.at / 1000) * 1000;
-      const answer = overtaken ? null : confirmed?.state;
+      // A state read from before an unknown result does not override either.
+      const answer =
+        overtaken || (unsure && rows.length) ? null : confirmed?.state;
       const known = new Map(
         objects(confirmed?.state.lanes).map((l) => [l.lane, l]),
       );
@@ -942,9 +957,20 @@
         let park = null;
         if (now) park = info.park;
         else if (row?.park_kind || (row?.state === "paused" && !pause))
-          park = { kind: row.park_kind, until: row.paused_until };
-        // A lane you paused also reads as held by hand: that is your pause.
-        if (pause && park?.kind === "manual") park = null;
+          park = {
+            kind: row.park_kind,
+            until: row.paused_until,
+            reason: row.park_reason,
+          };
+        // A lane you paused also reads as held by hand until you lift it: say
+        // that once, unless the hold has an end or a reason of its own.
+        if (
+          pause &&
+          park?.kind === "manual" &&
+          !endOf(park) &&
+          (!park.reason || park.reason === pause.reason)
+        )
+          park = null;
         return {
           name: typeof name === "string" ? name : "",
           row,
@@ -998,7 +1024,8 @@
         )
         .join("");
       const reset = Number.isFinite(fallback) ? `Reset to ${fallback}` : "Reset";
-      return `<select data-focus="oe:max:${esc(target)}" data-oe-max="${esc(target)}" aria-label="${esc(label)}"${off()}>${options}<option value="reset">${reset}</option></select>`;
+      const held = busy || unsure ? " disabled" : "";
+      return `<select data-focus="oe:max:${esc(target)}" data-oe-max="${esc(target)}" aria-label="${esc(label)}"${held}>${options}<option value="reset">${reset}</option></select>`;
     }
     const noteLine = (text) =>
       text ? `<p class="oe-note">${esc(text)}</p>` : "";
@@ -1018,17 +1045,20 @@
         ? ticketAnchor(repo, issue, `#${issue}`, `lane-ticket:${issue}`)
         : `#${issue}`;
     }
-    function heldText(park, via) {
+    // When a park ends; null for none. 2099 is how "until someone lifts it" is
+    // written.
+    function endOf(park) {
       const until = new Date(park.until ?? NaN);
-      // 2099 is how "until someone lifts it" is written.
-      const dated = Number.isFinite(until.getTime()) && until.getFullYear() < 2099;
-      const what =
-        park.kind === "credit"
-          ? "out of credit"
-          : park.kind === "overload"
-            ? "overloaded"
-            : "unavailable";
-      return `${what}${dated ? ` until ${localStamp(until)}` : ""}${via ? ` (shared with ${via})` : ""}`;
+      return Number.isFinite(until.getTime()) && until.getFullYear() < 2099
+        ? until
+        : null;
+    }
+    function heldText(park, via) {
+      const what = Object.hasOwn(PARK_WORDS, park.kind)
+        ? PARK_WORDS[park.kind]
+        : "unavailable";
+      const end = endOf(park);
+      return `${what}${end ? ` until ${localStamp(end)}` : ""}${via ? ` (shared with ${via})` : ""}${park.reason ? `: ${park.reason}` : ""}`;
     }
     function laneRow(lane, m) {
       const { name, row, pause, park } = lane;
@@ -1048,7 +1078,12 @@
         health = "idle";
       const lines = [];
       if (pause) {
-        if (active) lines.push(`paused - finishing ${tickets}`);
+        if (active)
+          lines.push(
+            active === "stuck"
+              ? `paused - ${working}`
+              : `paused - finishing ${tickets}`,
+          );
         const reason = pause.reason ? `: ${esc(pause.reason)}` : "";
         lines.push(`paused by you${reason}`);
       } else if (active) lines.push(working);
@@ -1063,11 +1098,12 @@
                 ? HANDOFF_TEXT
                 : health,
         );
-      const tone = pause
-        ? "paused"
-        : active === "stuck"
+      const tone =
+        active === "stuck"
           ? "stuck"
-          : active
+          : pause
+            ? "paused"
+            : active
             ? "running"
             : park
               ? "paused"
@@ -1093,8 +1129,9 @@
             ),
           );
         }
-        const paused = Boolean(m.applied?.paused?.includes(name));
-        if (Boolean(pause) !== paused)
+        const paused =
+          Array.isArray(m.applied?.paused) && m.applied.paused.includes(name);
+        if (pause || paused)
           notes.push(
             appliedNote(
               Boolean(pause),
@@ -1113,9 +1150,16 @@
       const said = [...new Set(notes)].map(noteLine).join("");
       return `<li class="oe-lane state-${tone}"><span class="lane-engine">${esc(name || "?")}</span><div class="oe-doing">${lines.map((line) => `<p class="lane-detail">${line}</p>`).join("")}</div><span class="oe-limit">${limit}</span><span class="oe-action">${button}</span>${said}${actionNote(`oe:max:${name}`)}${actionNote(`oe:pause:${name}`)}</li>`;
     }
+    // Why the scheduler is holding new work back, or "".
+    const holdText = (m) => String(m.applied?.hold || "");
     function queueBar(m) {
-      const word =
-        m.queue === undefined ? "unknown" : m.queue ? "paused" : "running";
+      const word = m.queue
+        ? "paused"
+        : holdText(m)
+          ? "holding new work"
+          : m.queue === undefined
+            ? "unknown"
+            : "running";
       let buttons = "";
       if (queueControls())
         buttons = (
@@ -1150,10 +1194,12 @@
       }
       return `<div class="oe-queue"><span>Queue: <strong>${word}</strong></span>${buttons}<span class="oe-total">${total}</span>${said}${actionNote("oe:queue")}${actionNote("oe:max:")}</div>`;
     }
+    const fileOf = (error) =>
+      String(error.file ?? "").match(/pauses|limits/)?.[0];
     function errorLine(error) {
       const message = String(error.message ?? "");
       const command = String(error.command ?? "");
-      const file = String(error.file ?? "").match(/pauses|limits/)?.[0];
+      const file = fileOf(error);
       const reset =
         file && laneControls()
           ? control(
@@ -1177,13 +1223,26 @@
           : readError
             ? `No status snapshot - Open Engine did not answer: ${readError}`
             : "No status snapshot - asking Open Engine";
+      if (!m.rows.length && confirmed && readError)
+        missing += `. It has not answered since: ${readError}`;
       const stale = staleNote(snapshot);
+      const hold = holdText(m);
+      // A reset that worked takes its error line with it; keep what it said.
+      const resetNote =
+        note?.key.startsWith("oe:reset:") &&
+        !m.errors.some((e) => note.key === `oe:reset:${fileOf(e)}`)
+          ? actionNote(note.key)
+          : "";
       return (
         (framed()
           ? '<p class="oe-warn">Open Ringside in its own tab to use the controls</p>'
           : "") +
         queuePausedBanner(m.queue) +
         queueBar(m) +
+        (hold
+          ? `<p class="oe-warn">Open Engine is holding new work: ${esc(hold)}</p>`
+          : "") +
+        resetNote +
         m.errors.map(errorLine).join("") +
         (m.autoCloud === false
           ? '<p class="oe-warn">auto-* tickets have nowhere to go</p>'
@@ -1242,6 +1301,7 @@
         if (number <= shown) return;
         shown = number;
         snapshot = payload && typeof payload === "object" ? payload : {};
+        readStateIfNeeded(true);
         render();
       } catch (_) {
         // Keep the last-known lanes on a failed fetch.
@@ -1249,26 +1309,39 @@
     }
     // Starts a process on the server, so it is asked only when the snapshot
     // cannot answer: which lanes have a picker, or what to show without one.
+    // Returns the error code of a read that failed.
     async function readState() {
       const before = actions;
       const at = Date.now();
       try {
-        const answer = await request("/api/oe/state");
+        const answer = await request(
+          "/api/oe/state",
+          "json",
+          ACTION_TIMEOUT_MS,
+        );
         // An action started since: this answer may be from before it.
         if (before !== actions) return;
         if (!answer?.ok || !answer.state)
-          throw new Error(answer?.error?.message || "no answer");
+          throw Object.assign(
+            new Error(answer?.error?.message || "no answer"),
+            { code: answer?.error?.code },
+          );
         confirmed = { state: answer.state, at };
+        unsure = false;
         readError = "";
       } catch (error) {
         if (before !== actions) return;
         readError = error.message;
         readFailedAt = Date.now();
+        return error.code;
       }
     }
-    function readStateIfNeeded() {
-      if (busy || reading || confirmed || !offered("oe_queue")) return;
-      if (!laneControls() && objects(snapshot.lanes).length) return;
+    // polled: a new snapshot answer has just arrived.
+    function readStateIfNeeded(polled = false) {
+      if (busy || reading || !offered("oe_queue")) return;
+      const rows = objects(snapshot.lanes).length;
+      if (confirmed && !unsure && !(polled && !rows)) return;
+      if (rows && !laneControls()) return;
       if (Date.now() - readFailedAt < STATE_RETRY_MS) return;
       reading = true;
       readState().finally(() => {
@@ -1310,12 +1383,16 @@
       const answer = await post(action, args);
       // Snapshots asked for before now may predate the change.
       shown = sent;
-      const unknown = !answer || answer.error?.code === "unknown_result";
-      if (answer?.ok && answer.state)
+      const code = answer?.error?.code;
+      if (answer?.ok && answer.state) {
         confirmed = { state: answer.state, at: Date.now() };
-      else if (unknown) {
-        confirmed = null;
-        await readState();
+        unsure = false;
+      } else if (!answer || code === "unknown_result" || code === "internal") {
+        unsure = true;
+        if ((await readState()) === "busy") {
+          await new Promise((resolve) => setTimeout(resolve, BUSY_RETRY_MS));
+          await readState();
+        }
       }
       if (answer?.error?.code !== "needs_confirm")
         note = {
@@ -1326,7 +1403,7 @@
             ? "The connection dropped, so the result is unknown."
             : answer.ok
               ? String(answer.message ?? "")
-              : String(answer.error?.message || answer.error?.code || "refused"),
+              : `${answer.error?.message || code || "refused"}${code === "internal" ? " - the result is unknown" : ""}`,
         };
       busy = false;
       render(true);
@@ -1336,7 +1413,7 @@
     }
 
     // One dialog for both questions. Null when cancelled, else the reason typed.
-    function ask({ title, message, ok, reason = false }) {
+    function ask({ title, message, ok, reason = false, careful = false }) {
       const dialog = $("oe-dialog");
       if (dialog.open) return Promise.resolve(null);
       $("oe-dialog-title").textContent = title;
@@ -1355,6 +1432,8 @@
           { once: true },
         );
         dialog.showModal();
+        // Enter must not confirm something that cannot be taken back.
+        if (careful) $("oe-dialog-cancel").focus();
       });
     }
     // Asks, and on Cancel puts the focus back.
@@ -1420,11 +1499,12 @@
       const key = `oe:reset:${file}`;
       const answer = await act("controls.reset", { file }, key);
       if (answer?.error?.code !== "needs_confirm") return;
-      const lanes = answer.error.lanes ?? answer.lanes ?? [];
+      const listed = [answer.error.lanes ?? answer.lanes ?? []].flat();
       const yes = await askAt(key, {
         title: "Reset paused lanes?",
-        message: `${answer.error.message ?? ""}\nLanes: ${lanes.join(", ")}`,
+        message: `${answer.error.message ?? ""}\nLanes: ${listed.join(", ")}`,
         ok: "Reset",
+        careful: true,
       });
       if (yes !== null)
         await act("controls.reset", { file, confirm: true }, key);
@@ -2225,7 +2305,31 @@
     e.preventDefault();
     showView("runs");
   };
+  // Keys that change a closed picker's value: on Windows each press would save.
+  const STEP_KEYS = new Set([
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+  ]);
+  function stepsClosedPicker(e) {
+    if (e.target?.dataset?.oeMax === undefined) return false;
+    if (e.altKey || e.ctrlKey || e.metaKey) return false;
+    // A single character is type-ahead; Space opens the list.
+    if (!STEP_KEYS.has(e.key) && (e.key.length !== 1 || e.key === " "))
+      return false;
+    try {
+      return !e.target.matches(":open");
+    } catch (_) {
+      return true; // a browser without :open sends no keys from an open list
+    }
+  }
   document.addEventListener("keydown", (e) => {
+    if (stepsClosedPicker(e)) e.preventDefault();
     if (
       e.key !== "Escape" ||
       $("settings").open ||

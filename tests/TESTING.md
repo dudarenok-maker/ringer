@@ -49,9 +49,6 @@ Models and sample counts, compact/expand, reconnect and empty states.
 Safe actions: run the Python suite and dependency-free Node checks. The preview
 command below creates its own temporary state, model database, active-run registry
 and logs. It launches no workers and never reads or modifies real run history.
-It does not isolate Open Engine's scripts: set `RINGER_OPEN_ENGINE_HOME` to an
-empty folder for steps 3 to 9, or an installed Open Engine with `oe-api.ps1`
-gives the preview working controls over the real queue.
 
 1. Run `RINGER_NO_SELF_UPDATE=1 python3 -m unittest discover -s tests -v`.
 2. Run `node tests/ringside_frontend_test.js` (Node is optional for the Python suite).
@@ -124,7 +121,8 @@ Verification steps, at 1440 px, then 700 px and 400 px wide, on
    picker.
 5. Keyboard only: Tab reaches every control with a visible outline, Enter opens
    and confirms the dialog, and focus returns to the same control afterwards.
-   Open a picker with Enter or Space, choose with the arrows, confirm.
+   Arrows and typing on a closed picker change nothing; open it with Enter,
+   Space or Alt+Down, choose with the arrows, confirm.
 6. Leave a picker open for ten seconds: it stays open.
 7. Overwrite `lane-pauses.json` with `x` and act once: the error shows with
    **Reset paused lanes**, which lists the lanes before doing anything.
